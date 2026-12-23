@@ -1,1 +1,118 @@
-# lilypad
+# Lilypad
+
+Play multiplayer games with friends without port forwarding.
+
+One small server, `lilypad-server`, has a forwarded port. Everybody else needs nothing: a player hosts from inside
+the game, or runs a dedicated server anywhere, and gets a code such as `7K3M-QX9D`. Friends type the code. The two
+computers connect directly if their routers allow it, and through the server if not. Everything between them is
+encrypted end to end; the server cannot read it.
+
+It carries plain TCP connections, so games that speak WebSocket (or anything else over TCP) need no change to their
+protocol. Built on [iroh](https://www.iroh.computer), without using any server of theirs or anybody else's.
+
+* `crates/lilypad`: the library for games. See [docs/INTEGRATING.md](docs/INTEGRATING.md).
+* `crates/server`: `lilypad-server`.
+* `crates/cli`: `lilypad`, which puts any existing game server online and joins games.
+* [docs/PROTOCOL.md](docs/PROTOCOL.md): how it works, what it protects against, and the `/status` page.
+
+## Running the server
+
+It needs one port, **5459, both TCP and UDP**, forwarded in the router to the computer it runs on. No domain and no
+certificate: a DDNS name or a plain IP address will do.
+
+```sh
+curl -O https://raw.githubusercontent.com/PNRxA/lilypad/main/compose.yaml
+# Put your DDNS name or public IP address in LILYPAD_PUBLIC_HOST, then:
+docker compose up -d
+docker compose exec lilypad /lilypad-server address
+```
+
+The last command prints the address to configure games with, such as
+`lily.example.net:5459/bu3auhhf…`. The long part is the server's public key. It is not a secret; it is how games
+know that they talk to your server.
+
+> [!IMPORTANT]
+> **Back up the data volume** (`/data`, two small files). If it is lost, the server gets a new key, and with it a
+> new address: **every game has to be given the new address, and the codes of all dedicated servers change.**
+>
+> * `server.key` is what matters. With it alone the address and the codes come back. Keep it private: whoever has
+>   it can pose as your server.
+> * `codes.txt` remembers which codes belong to dedicated servers that are offline at the moment.
+>
+> `docker compose cp lilypad:/data ./lilypad-backup` copies both.
+
+If you mount a folder of the host instead of a volume, it has to be writable for user 1000 (or set `user:`).
+
+Without Docker, the [releases](https://github.com/PNRxA/lilypad/releases) have `lilypad-server` for Linux, Windows
+and macOS; it keeps its files in `./data`, or where `--data` says.
+
+To check it from outside, open `http://YOUR-HOST:5459/status` on a phone without Wi-Fi. That covers TCP. Forwarded
+UDP shows in games connecting directly: if they are always relayed, look at the UDP rule first.
+
+| Variable | Default | |
+| --- | --- | --- |
+| `LILYPAD_PORT` | 5459 | TCP and UDP |
+| `LILYPAD_PUBLIC_HOST` | | Only for the address in the log |
+| `LILYPAD_DATA` | `data` | |
+| `LILYPAD_RELAY_MBIT` | 32 | What the relay takes in, in Mbit/s, for everyone together. As much goes out again: set it below your upload |
+| `LILYPAD_RELAY_MBIT_EACH` | 8 | The same for one connection |
+| `LILYPAD_MAX_HOSTS`, `LILYPAD_MAX_HOSTS_PER_IP` | 2000, 20 | Games online at a time |
+| `LILYPAD_PUBLIC_UDP_PORT` | | If the router forwards another UDP port number |
+| `LILYPAD_CERT`, `LILYPAD_KEY` | | PEM files, see below |
+| `LILYPAD_BEHIND_PROXY` | false | See below |
+
+### With a domain and certificate
+
+Not needed, but possible. The address for games is then only `HOST:PORT`, and a lost `server.key` no longer changes
+it (the codes still change).
+
+* `LILYPAD_CERT` and `LILYPAD_KEY`: the server uses that certificate on TCP. Restart it when the files are renewed.
+* `LILYPAD_BEHIND_PROXY=true`: a reverse proxy does the HTTPS and passes everything on, including WebSocket upgrades
+  on `/relay`, and sets `X-Forwarded-For`. The address for games is the proxy's. **UDP does not go through the
+  proxy**: port 5459 UDP still has to be forwarded straight to the server, under the same host name. Do not let
+  anybody reach the TCP port other than through the proxy.
+
+## The command line tool
+
+```sh
+export LILYPAD_SERVER=lily.example.net:5459/bu3auhhf…
+
+# Next to a game server, on the same computer. --identity keeps the code the same for ever.
+lilypad --game tumblefire --game-version 9 host --port 7777 --identity lilypad.key
+
+# At a friend's
+lilypad --game tumblefire --game-version 9 join 7K3M-QX9D
+# connect to 127.0.0.1:40123 (ws://127.0.0.1:40123/)
+```
+
+Game and version have to be the same on both sides.
+
+> [!WARNING]
+> The game server sees all guests as coming from its own computer, 127.0.0.1. Many servers give local connections
+> special rights or no limits. Only use the tool with a dedicated server that treats everybody alike, never with a
+> single-player or hosted game. Games that use the library can tell guests apart.
+
+## Good to know
+
+* **Some networks cannot connect directly**: strict company networks, many mobile networks, two routers that both
+  give every connection a new port. Those games go through your server, which costs its bandwidth and adds the way
+  there and back.
+* **Players who are connected directly see each other's IP address**, as with any direct connection. "Relay only"
+  (`--relay-only`, or an option of the library) avoids that, on the side of whoever sets it.
+* When the server is down, games with a direct connection go on. Relayed ones pause and are lost if it does not come
+  back within some 20 seconds. Nobody new can join.
+* A code lets in whoever has it, while the game is online. Hosting from inside a game makes a new code every time.
+* If the server runs in the same home as a player who hosts, their games may stay relayed. That costs little, as the
+  server is next door.
+* Behind some Docker setups all visitors seem to have one address (the bridge's), so they share the limits per
+  address. If people are turned away for no reason, use `network_mode: host`.
+
+## Development
+
+```sh
+cargo test --workspace
+cargo build --workspace && sudo scripts/nat-test.sh   # Linux: real NATs in network namespaces
+```
+
+A release: set `version` in `Cargo.toml`, commit, and publish a release with the tag `vX.Y.Z` on GitHub. The
+workflow attaches the programs with `SHA256SUMS`, and pushes `ghcr.io/pnrxa/lilypad-server`.
