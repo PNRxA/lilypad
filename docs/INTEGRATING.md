@@ -17,7 +17,7 @@ Then see [your game](#each-game). Joining by address and LAN play stay as they a
 ## 1. The library
 
 ```toml
-lilypad = { git = "https://github.com/PNRxA/lilypad", tag = "v0.1.1" }
+lilypad = { git = "https://github.com/PNRxA/lilypad", tag = "v0.1.2" }
 ```
 
 * It runs on two threads of its own. Every call returns at once, so it can be used from `_process`.
@@ -25,6 +25,12 @@ lilypad = { git = "https://github.com/PNRxA/lilypad", tag = "v0.1.1" }
   code relies on rustls picking `ring` by itself, that keeps working: no feature for another provider is turned on.
 * It adds roughly 15 MB to a release build of the client library on Linux (about 6 MB zipped).
 * Rust 1.91 or later. Linux, Windows, macOS.
+* **macOS 10.14 is the oldest that can work on Intel, and 11.0 on Apple silicon** (there is none before). With Lilypad's
+  dependencies the program needs `SecTrustEvaluateWithError`, which came with 10.14. Rust by itself builds for 10.12, so
+  without a setting the file claims to run on systems where it does not. We build for 11.0 and have tried nothing older, so
+  use that unless you have such a Mac to test with. Set it in two places: `MACOSX_DEPLOYMENT_TARGET: "11.0"` in the
+  environment of `cargo build` for both architectures, and in Godot's `export_presets.cfg`
+  `application/min_macos_version_x86_64="11.0"` and `application/min_macos_version_arm64="11.0"`.
 
 ## 2. The server address
 
@@ -76,7 +82,7 @@ let hosting = lily.host(guest_listener_addr, HostOptions { max_guests: 7, ..Defa
 | --- | --- |
 | `Starting` | "Going online…"; also while a new code is on its way |
 | `Online` | the code, large, with a copy button: `hosting.code()` |
-| `Retrying(e)` | `e` and "Trying again…". The code stays valid; guests who are connected directly play on |
+| `Retrying(e)` | `e` and "Trying again…". `code()` stays valid, unless you asked for a new one: then it is `None` until the server has answered. Guests who are connected directly play on |
 | `Failed(e)` | `e`. It has given up. The game itself goes on; offer LAN play |
 
 Errors are sentences for players: `e.to_string()`. `hosting.peers()` lists guests with `route` (`Direct`, `Relayed`)
@@ -91,6 +97,8 @@ and `ping`.
   interfaces, the local network and VPNs included**, whether the connection ends up direct or relayed. The host's are
   sent as soon as somebody with the code connects. `relay_only: true` keeps a player's own ones from the other side, and
   is slower. It does not keep the other side from sending theirs. Offer it as "Hide my IP address".
+* **UPnP:** the library asks the router for a port (UPnP, NAT-PMP, PCP), which helps to connect directly.
+  `lily.set_port_mapping(false)` before `host` or `join` turns that off, and nothing else.
 
 ### Removing guests
 
@@ -99,6 +107,9 @@ and `ping`.
 | `hosting.kick(id)` | Ends this guest's connection. They see `Error::Kicked`: "The host removed you from the game." |
 | `hosting.set_open(false)` | Nobody new comes in; newcomers see `Error::HostNotOpen`. Those inside play on, but cannot come back if they lose their connection. `set_open(true)` opens again |
 | `hosting.new_code()?` | From this moment the old code lets nobody in; those inside play on. `code()` is `None` and `status()` is `Starting` until the new one is there, usually well under a second |
+
+While the lilypad server cannot be reached or refuses (`Retrying`), a new code takes longer, and `code()` is `None` all
+that time. About 20 at once are allowed and then one every 10 seconds: do not make one on every click.
 
 `id` is `Peer::id`, from `hosting.peers()` or, for the connection of a certain player, from `peers.get(addr)` when it was
 accepted: remember it with the player.
@@ -120,7 +131,7 @@ every time somebody joins, so a list keeps out nobody. If your game has lasting 
 * `Error::ServerTooOld`: **the lilypad server has to be 0.1.1 or later for this.** Kicking and closing work with any.
   Then say that the code stays, kick, and offer `set_open(false)`.
 
-The server allows some 20 new codes at once and then one every 10 seconds. Guests with version 0.1.0 of the library are
+Guests with version 0.1.0 of the library are
 told "The host has closed the game or lost their connection" when they are kicked or find the doors closed.
 
 ## 4. Guests are not local
@@ -211,38 +222,98 @@ somebody else.** Look for every place in the client that treats a loopback or pr
 "my own server", such as skipping a check of the server's identity, sending an older secret, or offering debug
 commands. Pass along how the connection was made (own, address, code) and decide by that, not by the address.
 
-Never file anything about a server, such as a reconnect token, under `127.0.0.1:port`: the next stranger may get the same
-port.
+### Who is the host?
+
+`joining.host_id()` is the public key of the host, a `HostId`. The other side of the connection has proven to own it. On the
+host `hosting.host_id()` is the same, from the start. As text it is 64 hex digits (`to_string()`, `parse()`), and
+`as_bytes()` gives the 32 bytes.
+
+**If both are equal, there is nobody in between.** Lilypad cannot check that by itself: a guest knows a code, and the
+lilypad server says whose code it is. Two kinds of people could use that to join the real game themselves and pass
+everything on, reading and changing it on the way:
+
+* another player, whose code your player typed instead of the right one,
+* **whoever runs the lilypad server**, or has broken into it: they can answer the right code with a key of their own.
+
+Neither has the host's key, so in both cases `joining.host_id()` is another one. **Do not use the code for this**: the
+lilypad server knows it, and it changes with `new_code()`.
+
+| The host | `host_id` |
+| --- | --- |
+| hosts from inside the game | New for every `lily.host()`, so after every restart. `new_code()` does not change it |
+| is a dedicated server with an identity file | Always the same |
+
+So read it from the `Joining` and the `Hosting` of the moment, for every connection of the game anew, and never keep it in
+a variable of the server that outlives the `Hosting`.
+
+### Reconnecting
+
+Never file anything about a server under `127.0.0.1:port`: the next stranger may get the same port. File it under
+`lilypad:` and the `host_id`. A reconnect token filed like that goes only to the host it came from, and is found again after
+`new_code()`, and for dedicated servers for good. A plain token is enough here.
 
 ### Coming back to a saved game
 
-**The code is good for reconnecting within one session only.** A game hosted from the client has another code every time,
-and after `new_code()`. Whatever is filed under the code is not found when friends go on with a saved game another day,
-and to the host's server they are strangers. So:
+A game that is hosted from inside the client has another code and another `host_id` every time. Whatever is filed under
+those is not found when friends go on with a saved game another day, and to the host's server they are strangers. So:
 
 * Give each saved game a random id of its own (16 bytes), stored in the save. The server tells it to its guests.
 * Clients file what proves that a seat is theirs under that id.
 
-**But any host can claim any id**, and everybody who has been in the game knows it. What a client sends to a server that
-claims the id must be of no use to anybody but the real one. A signature does that, if it covers the code:
+**But any host can claim any id**, and everybody who has been in the game knows it. What a client sends must be of no use
+to anybody but the server it is talking to. A signature does that, if it covers the host's key:
 
-1. For each saved game the client makes a key pair of its own (Ed25519), and files it under the id. When it gets its seat
+1. For each saved game the client makes a key pair of its own (Ed25519), and files it under the id. When it gets its seat,
    the server stores the public key with it.
-2. For every connection the server sends the id and 32 new random bytes.
-3. The client signs a fixed text that names the game and this purpose, the protocol version, the random bytes, the id,
-   **and the Lilypad code the player typed** (`Code::to_string()`, so that it is always written the same way).
-4. The server checks it with the key of the seat, the random bytes of this connection and **its own**
-   `hosting.code()`, never a code that the client sends along. No code at the moment: refuse, the client tries again.
+2. For every connection the server sends the id and 32 new random bytes, the challenge.
+3. The client signs these bytes. Every part has a fixed length, so there is only one way to read them:
 
-The code is what stops a dishonest host from joining the real game at the same time and passing its random bytes on to
-your player: that player typed the dishonest host's code, so the signature does not fit the real one. Without the code in
-it, signing does not help against this. For connections without Lilypad put a fixed word such as `direct` in its place,
-and accept that on the normal listener only, never on the guests'.
+   ```rust
+   const PURPOSE: &[u8] = b"your-game seat 1\0"; // another one for everything else that is signed
 
-A plain token is simpler, and enough within a session, filed under the code. Filed under the id of a saved game, **a
-dishonest host who knows the id gets the token, and can take that player's seat in the real game**, with all that belongs
-to it. If you do it all the same: one token per saved game, never one for all; a new one each time it is used; and ask
-the player before sending it to a code it has not been used with ("Is this the code your friend gave you?").
+   fn words(protocol: u32, challenge: &[u8; 32], save: &[u8; 16], host: Option<&[u8; 32]>) -> Vec<u8> {
+       let (by_code, key) = match host {
+           Some(key) => (1, key),
+           None => (0, &[0; 32]), // not through Lilypad: own server, LAN, address
+       };
+       [PURPOSE, &protocol.to_le_bytes(), challenge, save, &[by_code], key].concat()
+   }
+   ```
+
+   `host` is `joining.host_id()` whenever the player joined by code. It is there as soon as the status is `Connected`.
+   If it is `None` for a game joined by code, do not sign.
+4. The server puts together the same bytes from what **it** knows, and checks the signature with the key of the seat
+   (`verify_strict` in ed25519-dalek). Which `host` it uses depends on the listener: for the guests' listener
+   `hosting.host_id()`, and if there is none, refuse; for the normal one `None`. Never take it from the client, and
+   accept no other: not `None` on the guests' listener, not a key on the normal one.
+5. If the signature is wrong, end the connection with an error. Do not go on and give them a new seat: that is what
+   somebody in between would hope for. No signature because the client does not know the id is a new player.
+
+As with `Who`, the server crate does not need Lilypad for this: give each listener a function that returns
+`Option<[u8; 32]>`.
+
+Why this holds:
+
+| | |
+| --- | --- |
+| A dishonest host or lilypad server passes the real server's challenge on to your player | The player signs the key of the one in between, and the real server refuses it |
+| They keep a signature for later | The challenge is another one |
+| The host asks for a new code, and a guest inside loses the game's connection | The way through Lilypad and the key are the same: they reconnect as usual |
+| The host restarts, or goes offline and online again | Guests join again anyway, and get the new key from the new `Joining` |
+| A dedicated server restarts | Same key, new challenge |
+| Your player joined a dishonest server **by address** | It can pass the challenge on to the *normal* listener of the real server, as without Lilypad. It gets nothing on the guests' listener. Only TLS or a question to the player helps: "You know this game from elsewhere. Is this the right address?" |
+
+What it does not do: a **new** player has no seat yet that could be protected, and somebody in between can take part in
+the game as that player from the first day. Those who want to be sure compare `host_id` by another way, such as an
+invitation that carries it next to the code. Compare all of it: a key with the same first digits can be found by trying.
+
+And it proves the player to the server, not the server to the player: somebody in between can still pretend to be the
+saved game and show something made up. If that matters, let the saved game have a key pair as well, use its public key as
+the id (32 bytes), and let the server sign the client's challenge and its own `host_id` first, with another `PURPOSE`. The
+client checks that with the id and *its* `joining.host_id()` before it answers.
+
+**A plain token filed under the id of a saved game is not safe**: a dishonest host who knows the id gets it, and can take
+that player's seat in the real game, with all that belongs to it.
 
 ## 7. Dedicated servers
 
@@ -289,7 +360,8 @@ host --port …` or `join CODE` can stand in for either side. In Rust tests, `li
 
 Try by hand: a wrong code; no `LILYPAD_SERVER`; the lilypad server stopped before hosting, and during a game (goes on if
 direct; new guests get in again when it is back, with the same code); the host leaving; the host's program killed;
-another protocol version; a full game; a kick, and the kicked player typing the old code after a new one.
+another protocol version; a full game; `lily.shut_down()` with a game on screen; a kick, and the kicked player
+typing the old code after a new one.
 
 ### Required tests
 
@@ -298,6 +370,18 @@ another protocol version; a full game; a kick, and the kicked player typing the 
 2. A connection to the guests' listener that does not come from Lilypad gets none either.
 3. A client that joined by code does nothing it only does for servers on its own computer.
 4. If the server can trust a proxy: with that switched on, a guest who sends `X-Forwarded-For: 127.0.0.1` is still a guest.
+
+If players can come back to a saved game:
+
+5. **Somebody in between gets nothing.** This is the attack itself, with nothing made up: `a.host(real server)`,
+   `let inside = b.join(code of a)`, `let posing = b.host(address of inside)`, `c.join(code of posing)`, with three
+   `Lilypad`s. A client that has a seat in the saved game comes through `c`: the real server has to refuse it, and must
+   not give it a new seat. The same client through `a`'s code gets its seat.
+6. After `hosting.new_code()`, a guest who is inside drops the game's connection and connects again to the same
+   `joining.url()`: they get their seat.
+7. The host drops its `Hosting` and hosts again, while the game server goes on: a guest who joins with the new code gets
+   their seat.
+8. A signature made without a host is refused on the guests' listener, and one with a host on the normal listener.
 
 ## Each game
 
@@ -341,12 +425,14 @@ and the speed of a world they are alone in; whatever the host may do in future, 
   which somebody else could open the player's old save, **and skips the check whether this is the bay it knows**
   (`known.doubt`). For a game joined by code it must be false.
 * Bays have an id and players sign in with a key, so [coming back](#coming-back-to-a-saved-game) works already. What is
-  missing is the code: `signed_words` in `handshake.rs` covers the version, the challenge and the bay's id only.
-* `known` files bays by URL. Use `lilypad:CODE` there, not `127.0.0.1:port`. A friend's bay then has a new address every
-  session, so `doubt` answers `Moved`. That is not a false alarm to switch off: as long as the code is not signed, it is
-  what stops a stranger from passing on the greeting of your friend's bay and signing in there as you. Keep the question,
-  in words that fit ("You know this bay. Is this the code your friend gave you?"). Once the code is signed, `Moved` need not
-  ask any more for games joined by code.
+  missing is the host: `signed_words` in `handshake.rs` covers the version, the challenge and the bay's id only, so a
+  stranger can pass on the greeting of your friend's bay and sign in there as you. Add the host as above: one byte, and the
+  32 bytes of the key or zeros, at the end. `Identity::answer` gets it from `joining.host_id()`, `verify` from the
+  listener. It changes the handshake, so raise `PROTOCOL_VERSION`.
+* `known` files bays by URL. For joined games use `lilypad:` and the `host_id`, not `127.0.0.1:port`. A friend's bay then has
+  a new address every session, and `doubt` answers `Moved`. **Until the host is signed, keep that question**: it is all
+  that stops the stranger. Afterwards it need not be asked any more for games joined by code. For those joined by
+  address it stays.
 * Version: `PROTOCOL_VERSION`; the hash of the content stays in the greeting. The `password` works as before, and is not
   needed with a code.
 
@@ -358,8 +444,10 @@ and the speed of a world they are alone in; whatever the host may do in future, 
 * `Embedded::start(bind, data_dir)` listens once. Let it take a second listener with its `Who`, served by the same hub, or
   replace the address in `Server::run` before `conn::handle`. In the client (`client.rs`) do not set `lan`: loopback is enough.
 * `Config::embedded` allows 32 connections and closes the room when the local player has left; both are fine.
-* Tokens for coming back are filed by server (`LOCAL` for the own one). File those of joined games under the code, never
-  under `LOCAL` or the URL. That is for one session: for saved games see [coming back](#coming-back-to-a-saved-game).
+* Tokens for coming back are filed by server (`LOCAL` for the own one). File those of joined games under
+  `lilypad:` and the `host_id`, never under `LOCAL`, the URL or the code. That is for one session: for saved games sign the
+  host's key, see [coming back](#coming-back-to-a-saved-game). If you have already begun to sign the code, replace it by
+  the 32 bytes of `host_id`: with the code, guests who are inside cannot reconnect after `new_code()`.
 * A guest needs the room code as well as the Lilypad code. Better: the host's room is created first, and guests are shown
   the rooms or put into the only one.
 * Version: `PROTOCOL_VERSION`.

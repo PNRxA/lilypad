@@ -17,7 +17,8 @@
    the other has the key. The guest says code, game and version once more, and the host checks them itself.
 4. **Punch.** Inside that connection both tell each other the addresses they know of themselves: those of all their
    network interfaces, local ones included, and what discovery saw from outside. They try them all. When one works, the game
-   moves over without noticing. UPnP and NAT-PMP are asked for a port as well.
+   moves over without noticing. UPnP and NAT-PMP are asked for a port as well,
+   unless the game has turned that off.
 5. **Tunnel.** Every TCP connection of the game is a QUIC stream of its own, starting with one zero byte that
    announces it. Closing one direction, and resets, are passed on. A slow reader slows down the writer; at most
    2 MiB per guest and direction are on their way.
@@ -53,7 +54,7 @@ For launchers and monitoring. No library needed:
 * address without: `GET https://HOST:PORT/status`, with the usual certificate check
 
 ```json
-{"service":"lilypad","status":"ok","version":"0.1.1"}
+{"service":"lilypad","status":"ok","version":"0.1.2"}
 ```
 
 | | |
@@ -97,16 +98,53 @@ That is 40 bits.
 | --- | --- |
 | **Somebody without a code** | Learns nothing: not whether a game is online, nor any address. Guessing is slow: see below |
 | **Somebody on the way** | Sees encrypted traffic. Cannot pose as the server (pin or certificate) or the host (its key) |
-| **The server itself, or who takes it over** | Sees who plays with whom, when and how much, but not what. It could send guests to a host of its own, as it is what turns codes into keys. It could not read or change a game between two honest players |
+| **The server itself, or who takes it over** | Sees who plays with whom, when and how much. **It can also get in between**: see below |
 | **A guest** | May open 16 connections at once and 5 new ones per second (20 at first). Everything else is up to the game: a guest reaches the game server's port, and only that one |
 | **A malicious host** | Is a game server run by a stranger: the same danger as joining any address |
 | **Other software looking for a free relay** | The relay wants a token that the directory gives to hosts and guests, bound to their key and good for 48 hours. Per connection and in total its traffic is limited. Somebody determined can register as a host and get one; the limits then bound what it costs |
 
-Not protected: host and guest learn each other's addresses, those in their local networks included. "Relay only" keeps
-back one's own. Somebody who has had the code once knows the host's key, and can ask the host for its addresses until
-the session ends, even if they are not let in. Enough traffic
-from enough addresses can fill the server or its line, as with any home server. Somebody who had a token keeps it for
-up to 48 hours.
+### The server has to be trusted, unless the game checks the host
+
+The server turns codes into keys, and knows all codes. One that is dishonest can answer a guest with a key of its own, join
+the real host as a guest with the right code, and pass everything on, reading and changing it on the way. The host and the
+guest only check the code, so **Lilypad by itself does not notice**. If it stays honest, it sees encrypted traffic only.
+
+What it cannot do is to have the host's key. Both sides can ask the library for it (`Hosting::host_id`,
+`Joining::host_id`; on the guest it is the key that TLS has checked), and with somebody in between they differ. A game
+notices if players sign in with a signature that covers it: [INTEGRATING.md](INTEGRATING.md#who-is-the-host) says how. That
+protects players the game knows already. For new ones the two keys have to be compared in some other way.
+
+### After a new code
+
+Somebody who had the code before knows the host's key, and has tokens for the relay that are good for up to 48 hours. A
+new code does not take these away. The host does not let them in, and keeps them from being in the way of others:
+
+* Guests make a new key whenever they join. So every key gets one connection per session, and is refused after that. The
+  relay makes sure of the key.
+* A guest has to come through the relay at first; whoever comes directly is ignored.
+* At most 32 may wait who have not said hello. When there are more, the one who has waited longest has to go, not the
+  newcomer. Nobody waits longer than 10 seconds.
+
+What remains possible: each token is one more try, and right codes cost nothing, so somebody could have collected
+thousands of them while the code was valid. (Without a code, a token takes registering a game, which is limited to one
+every 10 seconds per address.) By using them up at some 100 per second they could still
+push out newcomers for as long as they last. They can ask the host for its addresses, and they can send data to the host
+through the relay, within the limits of the relay for each connection and in total. If somebody does that, end the session
+and host again: that is another key, and the tokens lead nowhere. With an identity file it takes another file.
+
+### Registrations
+
+A registration is signed, but does not say for which lilypad server it is. A dishonest server could pass on those of its
+hosts to another one, within two minutes. The host would seem to be online there, too: with a code that only
+the dishonest server learns, and that leads to a host that does not answer. The same goes for taking a host
+offline, if it uses both servers with the same key. It gives access to nothing, as everything else takes the host's key,
+and it takes a server that the host has chosen itself. So it stays as it is: servers would have to refuse
+registrations from older games for a change to be of use.
+
+### What else is not protected
+
+Host and guest learn each other's addresses, those in their local networks included. "Relay only" keeps back one's
+own. Enough traffic from enough addresses can fill the server or its line, as with any home server.
 
 ### Guessing codes
 
@@ -126,9 +164,11 @@ Limits per address count an IPv6 /64 as one. The server keeps no log of addresse
 
 ## Versions
 
-0.1.0 and 0.1.1 work together, in any combination of host, guest and server. What needs 0.1.1:
+0.1.0, 0.1.1 and 0.1.2 work together, in any combination of host, guest and server. What needs a newer one:
 
-| | |
-| --- | --- |
-| A new code during a session | Host and server. With an older server the host is told at once, and keeps its code |
-| "The host removed you", "not letting anybody new in" | The guest. Older ones say that the host has closed the game |
+| | | |
+| --- | --- | --- |
+| A new code during a session | 0.1.1 | Host and server. With an older server the host is told at once, and keeps its code |
+| "The host removed you", "not letting anybody new in" | 0.1.1 | The guest. Older ones say that the host has closed the game |
+| `host_id` | 0.1.2 | Each side for itself; the other one and the server may be older |
+| Strangers cannot block newcomers | 0.1.2 | The host |
