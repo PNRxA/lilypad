@@ -71,7 +71,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.97.0
-      - run: rustup target add $TARGETS
+      - run: |
+          # shellcheck disable=SC2086 # several
+          rustup target add $TARGETS
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       # Without this, people would have to install the Visual C++ runtime.

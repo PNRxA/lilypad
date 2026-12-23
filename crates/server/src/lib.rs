@@ -208,7 +208,7 @@ impl Server {
         ServerAddr { host: host.into(), port: self.addr.port(), pin }
     }
 
-    /// Direct sessions go on without us; relayed ones end unless we are back within some 20 seconds.
+    /// Direct sessions go on without us; relayed ones end unless we are back within some 10 seconds.
     pub async fn shut_down(self) {
         self.shared.state.store(DRAINING, Relaxed);
         self.stop.cancel();

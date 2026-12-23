@@ -99,8 +99,8 @@ Game and version have to be the same on both sides.
   there and back.
 * **Players who are connected directly see each other's IP address**, as with any direct connection. "Relay only"
   (`--relay-only`, or an option of the library) avoids that, on the side of whoever sets it.
-* When the server is down, games with a direct connection go on. Relayed ones pause and are lost if it does not come
-  back within some 20 seconds. Nobody new can join.
+* When the server is down, games with a direct connection go on, and nobody new can join. Relayed games freeze: they
+  survive some 10 seconds, such as a restart, but not half a minute. Games may give up sooner by themselves.
 * A code lets in whoever has it, while the game is online. Hosting from inside a game makes a new code every time.
 * If the server runs in the same home as a player who hosts, their games may stay relayed. That costs little, as the
   server is next door.
