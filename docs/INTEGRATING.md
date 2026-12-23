@@ -17,7 +17,7 @@ Then see [your game](#each-game). Joining by address and LAN play stay as they a
 ## 1. The library
 
 ```toml
-lilypad = { git = "https://github.com/PNRxA/lilypad", tag = "v0.1.3" }
+lilypad = { git = "https://github.com/PNRxA/lilypad", tag = "v0.1.4" }
 ```
 
 * It runs on two threads of its own. Every call returns at once, so it can be used from `_process`.
@@ -190,6 +190,12 @@ With a function the server crate does not need Lilypad.
 
 Lilypad has limits itself: 16 connections at once and 5 new ones per second for each guest, and `max_guests`.
 
+**A guest who joins and never connects to the game server is let go after 5 minutes.** If the game is full and somebody else
+with the right code wants in, one minute without a connection to the game server is enough, also for those who had one
+before. They see `Error::NotUsed`; on the host they disappear from `hosting.peers()`, and the log says why. Your game need
+not do anything for this, if it connects when the status becomes `Connected`. Guests who have a connection are never let go for
+saying nothing: how long somebody may sit there without signing in is up to the game server, so give that a limit.
+
 ## 5. Joining
 
 ```rust
@@ -220,6 +226,7 @@ match lily.join(&typed, JoinOptions::default()) {
 | `BadCode`, `CodeNotFound` | Typed wrong; nobody online with it |
 | `WrongGame`, `VersionMismatch { host }` | |
 | `HostFull`, `HostNotOpen` | |
+| `NotUsed` | Ends a connection that the client has not used for minutes |
 | `HostGone`, `Kicked` | Also end a running game. After `Kicked` do not join again by yourself |
 | `TimedOut` | The host is registered but does not answer |
 | `ServerUnreachable`, `ServerNotTrusted`, `ServerFull`, `TooManyAttempts`, `BadServerAddress` | About the lilypad server |
@@ -334,14 +341,14 @@ They need no forwarded port either. Give them two options:
 | | |
 | --- | --- |
 | `--lilypad-server`, `LILYPAD_SERVER` | The address. Unset or empty: as before |
-| `--lilypad-identity`, `LILYPAD_IDENTITY` | Key file, by default `lilypad.key` in the data directory |
+| `--lilypad-identity`, `LILYPAD_IDENTITY` | Key file. By default next to the save and named after it, such as `<save>.lilypad.key`. Append to the whole name: `with_extension` turns `World 1.2` and `World 1.3` into the same file |
 
 ```rust
 let lily = Lilypad::new(config)?;
 let guests = TcpListener::bind("127.0.0.1:0").await?;
 let hosting = lily.host(guests.local_addr()?, HostOptions {
     max_guests: max_players,
-    identity: Some(data_dir.join("lilypad.key")),
+    identity: Some(data_dir.join(format!("{save_name}.lilypad.key"))), // one for each world
     ..Default::default()
 });
 tokio::spawn(accept_loop(guests, who_guests)); // beside the normal listener, with step 4
@@ -349,11 +356,35 @@ tracing::info!("friends can join with the code {}", hosting.online().await?);
 ```
 
 With the identity file **the code stays the same** for ever, and is reserved while the server is offline. It belongs in
-the backup, and must not be used by two servers at once. `online()` waits while the lilypad server is away, so do not
+the backup of the world. `online()` waits while the lilypad server is away, so do not
 hold up the start for it: the normal port has to work regardless. Log `hosting.status()` when it changes.
 
-Until a server has this, `lilypad host --port 7777 --identity lilypad.key` next to it does the same without a change, but
-without step 4: all guests share the exemptions of loopback. Never do that with a server in solo mode.
+**Every world needs a key file of its own**, also if several are saved in one folder: the key *is* the server, for the
+lilypad server and for the guests. Two worlds with the same key have the same code and the same `host_id`. What happens then:
+
+* If both run, both say `Online` and show the same code, but all guests reach the one that was started last. When one of
+  them stops, the code leads nowhere for up to 20 seconds, and then to the other one.
+* If they run in turns, friends with the code end up in whichever is running, and what clients have filed under the
+  `host_id`, such as reconnect tokens, is mixed up.
+
+If your server has used one `lilypad.key` for a folder up to now, let one world go on with it, so that its code stays, and
+make new ones for the others. The same goes for copies of a world: leave the key out if both are to run.
+
+### Without a change to the server
+
+`lilypad host --port 7777 --identity world.lilypad.key` next to an unchanged game server puts it online as well. Whether
+players can join depends on how far the game has come:
+
+| | |
+| --- | --- |
+| The game knows nothing of Lilypad | Works. Friends run `lilypad join CODE` and enter the address that it prints |
+| The client can join by code, and does not sign the host's key | Works, from inside the client too |
+| The client signs the host's key ([step 6](#coming-back-to-a-saved-game)) | **Joining from inside the client does not work**: guests arrive at the normal listener, where the server expects a signature without a host, and does not know the key. It has to refuse them. Joining with `lilypad join` and the address still works, as neither side knows of Lilypad then; but nobody notices somebody in between |
+
+Do not get around this by accepting any key on the normal listener: that is just what the signature is to prevent. Build
+Lilypad into the server instead, as above.
+
+In all cases it is without step 4: the guests share the exemptions of loopback. Never do that with a server in solo mode.
 
 Reverse proxy settings must not apply to the guests' listener: see the warning in [step 4](#4-guests-are-not-local).
 

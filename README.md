@@ -77,15 +77,19 @@ it (the codes still change).
 ```sh
 export LILYPAD_SERVER=lily.example.net:5459/bu3auhhf…
 
-# Next to a game server, on the same computer. --identity keeps the code the same for ever.
-lilypad --game tumblefire --game-version 9 host --port 7777 --identity lilypad.key
+# Next to a game server, on the same computer. --identity keeps the code the same for ever: one file for each world.
+lilypad --game tumblefire --game-version 9 host --port 7777 --identity world.lilypad.key
 
 # At a friend's
 lilypad --game tumblefire --game-version 9 join 7K3M-QX9D
 # connect to 127.0.0.1:40123 (ws://127.0.0.1:40123/)
 ```
 
-Game and version have to be the same on both sides.
+Game and version have to be the same on both sides. Start the game within 5 minutes after joining, or the host lets you go.
+
+Some games check who the host is when somebody joins by code from inside the game. They cannot do that with a server that
+only has `lilypad host` next to it, and refuse to join. Then use `lilypad join` as above, or a version of the game server
+that has Lilypad built in ([more](docs/INTEGRATING.md#without-a-change-to-the-server)).
 
 > [!WARNING]
 > The game server sees all guests as coming from its own computer, 127.0.0.1. Many servers give local connections

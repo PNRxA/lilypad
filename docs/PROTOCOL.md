@@ -54,7 +54,7 @@ For launchers and monitoring. No library needed:
 * address without: `GET https://HOST:PORT/status`, with the usual certificate check
 
 ```json
-{"service":"lilypad","status":"ok","version":"0.1.3"}
+{"service":"lilypad","status":"ok","version":"0.1.4"}
 ```
 
 | | |
@@ -164,7 +164,7 @@ Limits per address count an IPv6 /64 as one. The server keeps no log of addresse
 
 ## Versions
 
-0.1.0 to 0.1.3 work together, in any combination of host, guest and server. What needs a newer one:
+0.1.0 to 0.1.4 work together, in any combination of host, guest and server. What needs a newer one:
 
 | | | |
 | --- | --- | --- |
@@ -173,3 +173,4 @@ Limits per address count an IPv6 /64 as one. The server keeps no log of addresse
 | `host_id` | 0.1.2 | Each side for itself; the other one and the server may be older |
 | Strangers cannot block newcomers | 0.1.2 | The host |
 | A full game makes room for somebody who comes back after a crash | 0.1.3 | The host |
+| Guests who never connect to the game are let go | 0.1.4 | The host. Older guests say that the host has closed the game |
