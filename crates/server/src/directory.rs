@@ -478,6 +478,31 @@ mod tests {
         assert!(matches!(d.join(join(code, "a", "1"), ip(9)), Err(Refusal::TooMany)), "one try per network");
     }
 
+    /// The same with the real limits: somebody with a /48 tries 2250 codes from 225 addresses.
+    #[test]
+    fn one_network_cannot_use_up_the_real_limits() {
+        let d = directory(Limits::default());
+        let host = SecretKey::generate();
+        let code =
+            d.register(Register::new(&host, "a", "1", false, 0, unix_time()), ip(1)).ok().unwrap().code;
+        let nobody = Code::from_hash(&[1; 32]);
+        let inside = |n: u16| std::net::Ipv6Addr::new(0x2001, 0xdb8, 7, n, 0, 0, 0, 1).into();
+        let elsewhere = |n: u16| std::net::Ipv6Addr::new(0x2001, 0xdb8, 8, n, 0, 0, 0, 1).into();
+        let guess = |from| matches!(d.join(join(nobody, "a", "1"), from), Err(Refusal::NotFound));
+        let heard = (0..2250).filter(|n| guess(inside(n / 10))).count();
+        assert!((2000..=2250).contains(&heard), "{heard}");
+        for n in 0..100 {
+            assert!(d.join(join(code, "a", "1"), elsewhere(n)).is_ok());
+        }
+        assert!(d.join(join(code, "a", "1"), ip(2)).is_ok());
+        // Neighbours in that network wait a minute at most; much less if the guessing is over.
+        let start = Instant::now();
+        while d.join(join(code, "a", "1"), inside(1000)).is_err() {
+            assert!(start.elapsed() < Duration::from_secs(61));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn tokens_are_personal_and_expire() {
         let d = directory(Limits::default());

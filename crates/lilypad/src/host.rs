@@ -1,27 +1,28 @@
 use crate::{
-    Error, Peer, PeerId, PeerTable,
+    Error, HostId, Peer, PeerId, PeerTable,
     net::Directory,
     tunnel::pump,
-    wire::{Code, HEARTBEAT},
+    wire::{Code, HEARTBEAT, Registered},
 };
 use iroh::{
-    Endpoint, SecretKey, Watcher,
-    endpoint::{Connection, RecvStream, SendStream, VarInt},
+    Endpoint, EndpointId, SecretKey, Watcher,
+    endpoint::{Connection, IncomingAddr, RecvStream, SendStream, VarInt},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     future::Future,
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    pin::Pin,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::{Duration, Instant},
 };
 use tokio::{
     net::{TcpSocket, TcpStream},
-    sync::{Notify, Semaphore, watch},
+    sync::{Notify, watch},
     task::JoinSet,
     time::{sleep, sleep_until, timeout},
 };
@@ -30,14 +31,19 @@ use tokio_util::sync::CancellationToken;
 /// Connections a guest may open in a burst, and how quickly it may open more.
 const BURST: u32 = 20;
 const PACE: Duration = Duration::from_millis(200);
-/// Guests that have not said hello yet.
+/// Guests that have not said hello yet. Beyond that the one who has been silent for the longest has to go.
 const WAITING: usize = 32;
+/// Guests' keys remembered.
+const KNOWN: usize = 10_000;
 const HELLO_TIME: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_secs(3);
 /// Tokens are good for much longer.
 const RENEW: Duration = Duration::from_secs(3600);
 /// For what is still on its way when the host closes.
 const DRAIN: Duration = Duration::from_secs(1);
+
+/// What the directory says, and to which round.
+type Answer = (u64, Result<Registered, Error>);
 
 /// The first thing a guest says.
 #[derive(Serialize, Deserialize)]
@@ -93,6 +99,8 @@ pub enum HostStatus {
 /// What the game sees, all at once.
 #[derive(Clone)]
 struct Shown {
+    /// Unknown until the identity file has been read.
+    id: Option<HostId>,
     code: Option<Code>,
     status: HostStatus,
     /// Counts the codes asked for by the game. What the server says about an earlier one is out of date.
@@ -111,7 +119,8 @@ struct State {
 
 impl State {
     fn new() -> State {
-        let shown = Shown { code: None, status: HostStatus::Starting, round: 0, renews: None, open: true };
+        let shown =
+            Shown { id: None, code: None, status: HostStatus::Starting, round: 0, renews: None, open: true };
         State { shown: watch::Sender::new(shown), renew: Notify::new(), guests: Mutex::default() }
     }
     fn guests(&self) -> MutexGuard<'_, HashMap<usize, Connection>> {
@@ -133,10 +142,45 @@ impl State {
             }
         }
         let mut last = Last(self, Error::Local("hosting has stopped".into()));
-        if let Err(e) = run.await {
-            tracing::warn!("cannot host: {e:?}");
-            last.1 = e;
+        last.1 = match run.await {
+            Ok(()) => Error::shut_down(),
+            Err(e) => {
+                tracing::warn!("cannot host: {e:?}");
+                e
+            }
+        };
+    }
+}
+
+/// Decides who may say hello. Who had the code once can still reach the host with the relay token they got, as often
+/// as they like, but must not take the time or the place of others.
+#[derive(Default)]
+struct Porch {
+    /// Guests make a new key whenever they join, so nobody honest comes twice with the same one. Getting past
+    /// the relay with yet another takes a token from the directory, for a valid code or a game of one's own.
+    known: HashSet<EndpointId>,
+    /// Gone when the guest has said hello or has left.
+    waiting: VecDeque<Weak<CancellationToken>>,
+}
+
+impl Porch {
+    /// `None` for those who have had their chance. Otherwise it lasts until the token is cancelled.
+    fn admit(&mut self, key: EndpointId) -> Option<Arc<CancellationToken>> {
+        if self.known.len() >= KNOWN {
+            self.known.clear();
         }
+        if !self.known.insert(key) {
+            return None;
+        }
+        self.waiting.retain(|w| w.strong_count() > 0);
+        if self.waiting.len() >= WAITING
+            && let Some(oldest) = self.waiting.pop_front().and_then(|w| w.upgrade())
+        {
+            oldest.cancel();
+        }
+        let chance = Arc::new(CancellationToken::new());
+        self.waiting.push_back(Arc::downgrade(&chance));
+        Some(chance)
     }
 }
 
@@ -167,11 +211,24 @@ impl Hosting {
     /// The code for friends, once there is one. It stays the same while this value lives, unless
     /// [`Hosting::new_code`] is called.
     pub fn code(&self) -> Option<Code> {
-        self.state.shown.borrow().code
+        self.state.shown.borrow().code.filter(|_| !self.stop.is_cancelled())
     }
 
     pub fn status(&self) -> HostStatus {
-        self.state.shown.borrow().status.clone()
+        match self.state.shown.borrow().status.clone() {
+            failed @ HostStatus::Failed(_) => failed,
+            // Whatever the task is still busy with.
+            _ if self.stop.is_cancelled() => HostStatus::Failed(Error::shut_down()),
+            status => status,
+        }
+    }
+
+    /// The public key that guests see as [`crate::Joining::host_id`]. The same while this value lives, also after
+    /// [`Hosting::new_code`], and with an identity file for good.
+    ///
+    /// It is there at once, and with an identity file as soon as that has been read. There is no code before.
+    pub fn host_id(&self) -> Option<HostId> {
+        self.state.shown.borrow().id
     }
 
     /// Everyone connected at the moment.
@@ -218,8 +275,8 @@ impl Hosting {
             return Err(Error::CodeIsPermanent);
         }
         let _guests = self.state.guests();
-        let now = self.state.shown.borrow().clone();
-        match (now.status, now.renews) {
+        let renews = self.state.shown.borrow().renews;
+        match (self.status(), renews) {
             (HostStatus::Failed(e), _) => return Err(e),
             (_, Some(false)) => return Err(Error::ServerTooOld),
             // There has not been one yet, so nobody can have it.
@@ -240,6 +297,7 @@ impl Hosting {
             shown.wait_for(|s| matches!(s.status, HostStatus::Online | HostStatus::Failed(_))).await;
         match settled.as_deref() {
             Ok(Shown { status: HostStatus::Failed(e), .. }) => Err(e.clone()),
+            _ if self.stop.is_cancelled() => Err(Error::shut_down()),
             Ok(Shown { code: Some(code), .. }) => Ok(*code),
             _ => Err(Error::HostGone),
         }
@@ -269,37 +327,36 @@ impl Host {
         let state = Arc::new(State::new());
         let stop = running.stop.child_token();
         let (peers, permanent) = (self.peers.clone(), self.options.identity.is_some());
+        // Without a file the key is there before this returns.
+        let key = (!permanent).then(SecretKey::generate);
+        state.shown.send_modify(|s| s.id = key.as_ref().map(|k| HostId(k.public())));
         let (s, token) = (state.clone(), stop.clone());
-        running.spawn(async move { s.clone().watch_over(self.run(&s, token)).await });
+        running.spawn(async move { s.clone().watch_over(self.run(key, &s, token)).await });
         Hosting { state, peers, permanent, stop, _running: running }
     }
 
-    async fn run(self, state: &Arc<State>, stop: CancellationToken) -> Result<(), Error> {
-        let key = match &self.options.identity {
-            Some(path) => identity(path).map_err(|e| {
+    async fn run(
+        self,
+        key: Option<SecretKey>,
+        state: &Arc<State>,
+        stop: CancellationToken,
+    ) -> Result<(), Error> {
+        let key = match (key, &self.options.identity) {
+            (Some(key), _) => key,
+            (None, Some(path)) => identity(path).map_err(|e| {
                 Error::Local(format!("the identity file {} cannot be used: {e}", path.display()))
             })?,
-            None => SecretKey::generate(),
+            (None, None) => SecretKey::generate(),
         };
+        state.shown.send_modify(|s| s.id = Some(HostId(key.public())));
         let retrying = |e: Error| {
             tracing::debug!("not online: {e:?}");
             state.show(HostStatus::Retrying(e));
         };
-        let keep = self.options.identity.is_some();
-        let register = async |host: &Host| {
-            let round = state.round();
-            let answer = host.directory.register(&key, &host.game, &host.version, keep, round).await;
-            if let Ok(r) = &answer {
-                state.shown.send_modify(|s| s.renews = Some(r.renews));
-            }
-            // Only a server that has been replaced by an older one refuses this.
-            let refused = |e| if round > 0 && matches!(e, Error::Local(_)) { Error::ServerTooOld } else { e };
-            (round, answer.map_err(refused))
-        };
         let (round, first) = loop {
             let answer = tokio::select! {
                 _ = stop.cancelled() => return Ok(()),
-                answer = register(&self) => answer,
+                answer = self.register(&key, state) => answer,
             };
             match answer.1 {
                 Ok(first) => break (answer.0, first),
@@ -321,7 +378,11 @@ impl Host {
         let mut next = tokio::time::Instant::now() + HEARTBEAT;
         let mut linked_by = Some(next);
         let host = Arc::new(self);
-        let waiting = Arc::new(Semaphore::new(WAITING));
+        let mut porch = Porch::default();
+        // A request to the directory. Guests come and go meanwhile, however long it takes.
+        let mut asking: Option<Pin<Box<dyn Future<Output = Answer> + Send + '_>>> = None;
+        // What is being asked may be out of date before there is an answer.
+        let mut ask_again = false;
         let mut guests = JoinSet::new();
         let cut = CancellationToken::new();
 
@@ -350,18 +411,26 @@ impl Host {
                         if before && !linked {
                             // Perhaps the server has restarted, and forgotten us.
                             registered.1 = Err(Error::ServerUnreachable);
-                            next = tokio::time::Instant::now();
+                            (next, ask_again) = (tokio::time::Instant::now(), true);
                         }
                     }
                     Err(_) => return Err(Error::Local("the network endpoint stopped".into())),
                 },
-                _ = state.renew.notified() => next = tokio::time::Instant::now(),
-                _ = sleep_until(next) => {
-                    let answer = tokio::select! {
-                        _ = stop.cancelled() => break,
-                        answer = register(&host) => answer,
+                _ = state.renew.notified() => (next, ask_again) = (tokio::time::Instant::now(), true),
+                _ = sleep_until(next), if asking.is_none() => {
+                    ask_again = false;
+                    asking = Some(Box::pin(host.register(&key, state)));
+                }
+                answer = async { asking.as_mut().expect("checked").await }, if asking.is_some() => {
+                    asking = None;
+                    let wait = if ask_again {
+                        Duration::ZERO
+                    } else if answer.1.is_ok() {
+                        HEARTBEAT
+                    } else {
+                        RETRY
                     };
-                    next = tokio::time::Instant::now() + if answer.1.is_ok() { HEARTBEAT } else { RETRY };
+                    next = tokio::time::Instant::now() + wait;
                     if let Ok(r) = &answer.1 && renewed.elapsed() > RENEW {
                         renewed = Instant::now();
                         let config = host.directory.relay(&r.relay)?;
@@ -374,19 +443,24 @@ impl Host {
                     let Some(incoming) = incoming else {
                         return Err(Error::Local("the network endpoint stopped".into()));
                     };
-                    let Ok(permit) = waiting.clone().try_acquire_owned() else {
+                    // Guests know no other way at first; direct ones are found once they are connected.
+                    let IncomingAddr::Relay { endpoint_id, .. } = incoming.remote_addr() else {
+                        incoming.ignore();
+                        continue;
+                    };
+                    let Some(chance) = porch.admit(endpoint_id) else {
                         incoming.refuse();
                         continue;
                     };
                     let (host, state, cut) = (host.clone(), state.clone(), cut.clone());
                     guests.spawn(async move {
-                        let hello = timeout(HELLO_TIME, async {
+                        let hello = chance.run_until_cancelled(async {
                             let conn = incoming.await.ok()?;
                             let first = conn.accept_bi().await.ok()?;
                             host.welcome(conn, first, state).await
                         });
-                        let guest = hello.await.ok().flatten();
-                        drop(permit);
+                        let guest = timeout(HELLO_TIME, hello).await.ok().flatten().flatten();
+                        drop(chance);
                         if let Some(guest) = guest {
                             host.serve(&guest.conn, &cut).await;
                         }
@@ -395,6 +469,7 @@ impl Host {
             }
         }
 
+        drop(asking);
         let unlist = timeout(3 * DRAIN, host.directory.close(&key));
         let dismiss = async {
             let _ = timeout(DRAIN, host.drained(state)).await;
@@ -407,6 +482,18 @@ impl Host {
         guests.shutdown().await;
         close(&endpoint).await;
         Ok(())
+    }
+
+    async fn register(&self, key: &SecretKey, state: &State) -> Answer {
+        let round = state.round();
+        let keep = self.options.identity.is_some();
+        let answer = self.directory.register(key, &self.game, &self.version, keep, round).await;
+        if let Ok(r) = &answer {
+            state.shown.send_modify(|s| s.renews = Some(r.renews));
+        }
+        // Only a server that has been replaced by an older one refuses this.
+        let refused = |e| if round > 0 && matches!(e, Error::Local(_)) { Error::ServerTooOld } else { e };
+        (round, answer.map_err(refused))
     }
 
     /// Checks a new guest and answers. If they may stay, they are on the list then.
@@ -602,6 +689,27 @@ mod tests {
         task.abort();
         assert!(task.await.is_err());
         assert!(matches!(state.shown.borrow().status, HostStatus::Failed(_)));
+    }
+
+    #[test]
+    fn the_porch_is_for_newcomers() {
+        let mut porch = Porch::default();
+        let key = || SecretKey::generate().public();
+        let first = key();
+        let silent: Vec<_> = std::iter::once(first)
+            .chain(std::iter::repeat_with(key))
+            .take(WAITING)
+            .map(|k| porch.admit(k).unwrap())
+            .collect();
+        assert!(porch.admit(first).is_none(), "once is enough");
+        assert!(silent.iter().all(|c| !c.is_cancelled()));
+        let next = porch.admit(key()).unwrap();
+        assert!(silent[0].is_cancelled() && !silent[1].is_cancelled());
+        // Those who have said hello make room.
+        drop(silent);
+        let more: Vec<_> = (1..WAITING).map(|_| porch.admit(key()).unwrap()).collect();
+        assert!(!next.is_cancelled() && more.iter().all(|c| !c.is_cancelled()));
+        assert!(porch.admit(first).is_none());
     }
 
     #[tokio::test]

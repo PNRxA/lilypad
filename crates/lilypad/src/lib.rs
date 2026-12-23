@@ -40,13 +40,13 @@ pub use error::Error;
 pub use host::identity;
 pub use host::{HostOptions, HostStatus, Hosting};
 pub use join::{JoinOptions, JoinStatus, Joining};
-pub use peers::{Peer, PeerId, PeerTable, Route};
+pub use peers::{HostId, Peer, PeerId, PeerTable, Route};
 pub use wire::{Code, ServerAddr};
 
 use std::{
     future::Future,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
 use tokio::runtime::Runtime;
@@ -157,13 +157,20 @@ impl Lilypad {
         Ok(guest.start(self.inner.clone()))
     }
 
+    /// Whether to ask the router for a port with UPnP, NAT-PMP or PCP, which helps to connect directly. It does at
+    /// first. Counts for what is hosted or joined from now on. With `relay_only` it is never asked.
+    pub fn set_port_mapping(&self, on: bool) {
+        self.directory.map_ports.store(on, Relaxed);
+    }
+
     /// For the game server, to tell guests of any [`Lilypad::host`] from the player at this computer.
     pub fn peers(&self) -> PeerTable {
         self.peers.clone()
     }
 
     /// For the end of the program: closes everything and blocks until goodbyes are said, but not longer than
-    /// this. Half a second is plenty; without it guests notice only after some 30 seconds.
+    /// this. Half a second is plenty; without it guests notice only after some 30 seconds. What there is, and what is
+    /// hosted or joined later, has failed or ended from then on.
     pub fn shut_down(&self, at_most: Duration) {
         self.inner.stop.cancel();
         wait_for(&self.inner.tasks, at_most);

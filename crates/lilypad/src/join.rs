@@ -1,5 +1,5 @@
 use crate::{
-    Error, Route,
+    Error, HostId, Route,
     host::{Hello, bye, close},
     net::Directory,
     peers::route,
@@ -12,7 +12,7 @@ use iroh::{
 };
 use std::{
     net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinSet, time::timeout};
@@ -51,6 +51,7 @@ enum State {
 /// A way to a friend's game. Dropping it closes the connection.
 pub struct Joining {
     state: watch::Receiver<State>,
+    host: Arc<OnceLock<HostId>>,
     stop: CancellationToken,
     _running: Arc<crate::Inner>,
 }
@@ -58,6 +59,9 @@ pub struct Joining {
 impl Joining {
     pub fn status(&self) -> JoinStatus {
         match &*self.state.borrow() {
+            State::Connecting | State::Connected(..) if self.stop.is_cancelled() => {
+                JoinStatus::Ended(Error::shut_down())
+            }
             State::Connecting => JoinStatus::Connecting,
             State::Connected(addr, conn) => {
                 let (route, ping) = route(conn);
@@ -65,6 +69,12 @@ impl Joining {
             }
             State::Ended(e) => JoinStatus::Ended(e.clone()),
         }
+    }
+
+    /// The public key of the host, who has proven to own it. There from the moment this is connected, and still when it
+    /// has ended. Compare or sign it to be sure that nobody sits in between; see [`HostId`].
+    pub fn host_id(&self) -> Option<HostId> {
+        self.host.get().copied()
     }
 
     /// `ws://127.0.0.1:<port>/`, once connected.
@@ -78,6 +88,7 @@ impl Joining {
     /// Waits for the address to connect to. Works in any async runtime.
     pub async fn connected(&self) -> Result<SocketAddr, Error> {
         match self.when(|s| !matches!(s, State::Connecting)).await {
+            _ if self.stop.is_cancelled() => Err(Error::shut_down()),
             State::Connected(addr, _) => Ok(addr),
             State::Ended(e) => Err(e),
             State::Connecting => Err(Error::TimedOut),
@@ -136,19 +147,26 @@ impl Guest {
         let (tell, state) = watch::channel(State::Connecting);
         let stop = running.stop.child_token();
         let token = stop.clone();
+        let host = Arc::new(OnceLock::new());
+        let proven = host.clone();
         running.spawn(async move {
             let tell = Tell(tell);
-            let end = self.run(&tell.0, token).await;
+            let end = self.run(&tell.0, &proven, token).await;
             tell.0.send_replace(State::Ended(end));
         });
-        Joining { state, stop, _running: running }
+        Joining { state, host, stop, _running: running }
     }
 
-    async fn run(self, tell: &watch::Sender<State>, stop: CancellationToken) -> Error {
+    async fn run(
+        self,
+        tell: &watch::Sender<State>,
+        proven: &OnceLock<HostId>,
+        stop: CancellationToken,
+    ) -> Error {
         let key = SecretKey::generate();
         let request = Join { guest: key.public(), game: self.game, version: self.version, code: self.code };
         let found = tokio::select! {
-            _ = stop.cancelled() => return Error::HostGone,
+            _ = stop.cancelled() => return Error::shut_down(),
             found = self.directory.join(&request) => match found {
                 Ok(found) => found,
                 Err(e) => return e,
@@ -167,11 +185,13 @@ impl Guest {
             let local = |e: std::io::Error| Error::Local(e.to_string());
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.map_err(local)?;
             let addr = listener.local_addr().map_err(local)?;
+            // Not what the directory says, but what TLS has checked.
+            let _ = proven.set(HostId(conn.remote_id()));
             tell.send_replace(State::Connected(addr, conn.clone()));
             Ok(forward(listener, conn).await)
         };
         let end = tokio::select! {
-            _ = stop.cancelled() => Error::HostGone,
+            _ = stop.cancelled() => Error::shut_down(),
             end = session => end.unwrap_or_else(|e| e),
         };
         close(&endpoint).await;

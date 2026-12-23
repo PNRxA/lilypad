@@ -32,6 +32,9 @@ struct Options {
     /// Never connect directly: hides addresses, costs speed
     #[arg(long, global = true)]
     relay_only: bool,
+    /// Do not ask the router for a port (UPnP, NAT-PMP, PCP)
+    #[arg(long, global = true)]
+    no_port_mapping: bool,
 }
 
 #[derive(Subcommand)]
@@ -68,6 +71,7 @@ async fn main() -> Result<()> {
         bail!("set --server or LILYPAD_SERVER to the address of your lilypad server")
     };
     let lily = Lilypad::new(Config { server, game: options.game, version: options.game_version })?;
+    lily.set_port_mapping(!options.no_port_mapping);
     let run = async {
         match command {
             Command::Host { port, ip, identity, max_guests } => {

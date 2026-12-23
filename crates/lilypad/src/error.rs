@@ -39,6 +39,13 @@ pub enum Error {
     Local(String),
 }
 
+impl Error {
+    /// After [`crate::Lilypad::shut_down`].
+    pub(crate) fn shut_down() -> Error {
+        Error::Local("online play has been shut down".into())
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(match self {

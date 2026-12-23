@@ -1,11 +1,13 @@
 //! Who is behind a connection that seems to come from this computer.
 
+use crate::Error;
 use iroh::{EndpointId, endpoint::Connection};
 use std::{
     collections::HashMap,
     fmt,
     hash::{BuildHasher, RandomState},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    str::FromStr,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
@@ -27,6 +29,40 @@ impl fmt::Display for PeerId {
 impl fmt::Debug for PeerId {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "PeerId({self})")
+    }
+}
+
+/// A host's public key: 64 hex digits as text, 32 bytes for signing.
+///
+/// Whoever is at the other end of a [`crate::Joining`] has proven to own it, so both sides can compare it to rule
+/// out somebody in between who passes everything on, be it another player or the lilypad server. A host
+/// without an identity file has a new one each time it goes online; [`crate::Hosting::new_code`] does not change it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HostId(pub(crate) EndpointId);
+
+impl HostId {
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+    pub fn from_bytes(bytes: &[u8; 32]) -> Result<HostId, Error> {
+        EndpointId::from_bytes(bytes).map(HostId).map_err(|_| Error::Local("not the key of a host".into()))
+    }
+}
+
+impl fmt::Display for HostId {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl fmt::Debug for HostId {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "HostId({self})")
+    }
+}
+impl FromStr for HostId {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<HostId, Error> {
+        s.trim().parse().map(HostId).map_err(|_| Error::Local("not the key of a host".into()))
     }
 }
 
@@ -159,6 +195,18 @@ mod tests {
     use super::*;
     use iroh::SecretKey;
     use std::collections::HashSet;
+
+    #[test]
+    fn host_ids_as_text_and_bytes() {
+        let id = HostId(SecretKey::from_bytes(&[1; 32]).public());
+        let text = id.to_string();
+        assert!(text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(text.parse(), Ok(id));
+        assert_eq!(HostId::from_bytes(id.as_bytes()), Ok(id));
+        assert!("7K3M-QX9D".parse::<HostId>().is_err());
+        // Not a point on the curve.
+        assert!(HostId::from_bytes(&[2; 32]).is_err());
+    }
 
     #[test]
     fn stand_ins_are_distinct_unpredictable_and_never_local() {

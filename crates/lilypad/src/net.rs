@@ -22,7 +22,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
 };
@@ -144,6 +144,7 @@ pub struct Directory {
     addr: ServerAddr,
     /// The server's clock minus ours, in wrapping seconds.
     ahead: AtomicU64,
+    pub map_ports: AtomicBool,
 }
 
 impl Directory {
@@ -159,7 +160,7 @@ impl Directory {
             .tcp_nodelay(true)
             .build()
             .map_err(|e| local(&e))?;
-        Ok(Directory { http, addr, ahead: AtomicU64::new(0) })
+        Ok(Directory { http, addr, ahead: AtomicU64::new(0), map_ports: AtomicBool::new(true) })
     }
 
     async fn ask<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T, Failure> {
@@ -261,7 +262,10 @@ impl Directory {
             .net_report_config(reports)
             .transport_config(quic);
         if relay_only {
-            builder = builder.clear_ip_transports().portmapper_config(PortmapperConfig::Disabled);
+            builder = builder.clear_ip_transports();
+        }
+        if relay_only || !self.map_ports.load(Relaxed) {
+            builder = builder.portmapper_config(PortmapperConfig::Disabled);
         }
         builder.bind().await.map_err(|e| Error::Local(e.to_string()))
     }
