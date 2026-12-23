@@ -17,10 +17,14 @@ Then see [your game](#each-game). Joining by address and LAN play stay as they a
 ## 1. The library
 
 ```toml
-lilypad = { git = "https://github.com/PNRxA/lilypad", tag = "v0.1.2" }
+lilypad = { git = "https://github.com/PNRxA/lilypad", tag = "v0.1.3" }
 ```
 
 * It runs on two threads of its own. Every call returns at once, so it can be used from `_process`.
+* **The library with your game stays loaded once `Lilypad::new` has been called**, until the program ends. Lilypad sees to
+  that itself: an engine that unloads it while a thread is still at work would crash. In the Godot editor it means that an
+  extension which has used Lilypad *in the editor process* cannot be reloaded; godot-rust then asks for a restart. Games that
+  are started from the editor run in a process of their own, so do not call `Lilypad::new` from `@tool` code.
 * It uses rustls 0.23 with `ring`, passes its provider explicitly, and does not touch the process-wide default. If your
   code relies on rustls picking `ring` by itself, that keeps working: no feature for another provider is turned on.
 * It adds roughly 15 MB to a release build of the client library on Linux (about 6 MB zipped).
@@ -76,7 +80,14 @@ Start the embedded server on a loopback port, then put it online:
 let hosting = lily.host(guest_listener_addr, HostOptions { max_guests: 7, ..Default::default() });
 ```
 
-`max_guests` counts computers without the host's own. Every frame, or a few times per second:
+`max_guests` counts computers without the host's own. **Best set it two higher than the free seats, and let the game server
+count the seats**: a friend whose game has crashed can then come back at once and get their seat again, while their old
+connection still counts as a guest. That one is noticed after 30 seconds. If the game cannot count, use the number of
+free seats. Lilypad then helps as far as it can: when it is full and somebody with the right code knocks, a guest who has
+not been heard of for 12 seconds has to go. (Guests who are well are heard at least every 5 seconds, also when they do
+nothing.) Whoever comes back sooner than some 7 seconds after the crash still gets `HostFull`, and has to try again.
+
+Every frame, or a few times per second:
 
 | `hosting.status()` | Show |
 | --- | --- |
@@ -92,7 +103,8 @@ and `ping`.
   `identity` alone.
 * **Closing:** stop the game server first, so its goodbye still reaches the guests, then drop `hosting`. When the
   program ends, call `lily.shut_down(Duration::from_millis(500))` last; without it guests wait for a timeout of some
-  30 seconds. (Dropping alone is enough while the program goes on.)
+  30 seconds. It never takes longer than you allow, and ends Lilypad's threads if it can. (Dropping alone is enough while the
+  program goes on.)
 * **Addresses:** host and guest learn each other's IP addresses, not only the public one but **those of all network
   interfaces, the local network and VPNs included**, whether the connection ends up direct or relayed. The host's are
   sent as soon as somebody with the code connects. `relay_only: true` keeps a player's own ones from the other side, and
