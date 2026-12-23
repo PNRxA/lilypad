@@ -4,6 +4,9 @@
 # - Publishing a release on GitHub, with that tag: builds everything, attaches it to that release and pushes the image.
 # If something fails on the way, "Re-run failed jobs". "Re-run all jobs" would refuse a tag that is there by then.
 #
+# Runners with macOS are scarce, so nothing waits for them: the job "mac" tests and builds on its own, and "publish-mac"
+# adds the archive to the release later. If only that failed or was cancelled, "Re-run failed jobs" repeats just that.
+#
 # "Run workflow" without "publish" is a trial: the same builds, as artifacts of the run, and nothing is published.
 name: Release
 
@@ -19,12 +22,6 @@ on:
 
 permissions:
   contents: read
-
-concurrency:
-  # One publishing run at a time, however it was started. One more waits; yet another would take its place.
-  # Trials have a group of their own, so they never replace one that waits.
-  group: release-${{ (github.event_name == 'release' || inputs.publish) && 'publish' || github.ref }}
-  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -80,6 +77,8 @@ jobs:
   test:
     needs: plan
     uses: ./.github/workflows/ci.yml
+    with:
+      skip-mac: true
 
   build:
     needs: plan
@@ -91,15 +90,13 @@ jobs:
           - { platform: linux-x86_64, os: ubuntu-latest, targets: x86_64-unknown-linux-musl }
           - { platform: linux-arm64, os: ubuntu-24.04-arm, targets: aarch64-unknown-linux-musl }
           - { platform: windows-x86_64, os: windows-latest, targets: x86_64-pc-windows-msvc }
-          - { platform: macos-universal, os: macos-latest, targets: "aarch64-apple-darwin x86_64-apple-darwin" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       PLATFORM: ${{ matrix.platform }}
       TARGETS: ${{ matrix.targets }}
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
-    steps:
+    steps: &build
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -114,6 +111,9 @@ jobs:
       # Without this, people would have to install the Visual C++ runtime.
       - if: runner.os == 'Windows'
         run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+      # As in ci.yml, which tests the other systems. Here, so that it takes one Mac and not two.
+      - if: runner.os == 'macOS'
+        run: cargo test --workspace --locked --no-fail-fast
       - name: Build
         run: |
           mkdir -p out dist
@@ -135,10 +135,22 @@ jobs:
           fi
       - uses: actions/upload-artifact@v7
         with:
-          name: lilypad-${{ matrix.platform }}
+          name: lilypad-${{ env.PLATFORM }}
           path: dist/
           if-no-files-found: error
           retention-days: 7
+          overwrite: true
+
+  mac:
+    needs: plan
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      PLATFORM: macos-universal
+      TARGETS: aarch64-apple-darwin x86_64-apple-darwin
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps: *build
 
   image:
     needs: [plan, test]
@@ -153,7 +165,8 @@ jobs:
       contents: read
       packages: write
     env:
-      TAG: ${{ needs.plan.outputs.version }}-${{ matrix.arch }}
+      # By commit, as another run may be building the same version.
+      TAG: ${{ github.sha }}-${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -173,7 +186,7 @@ jobs:
           docker push "$IMAGE:$TAG"
 
   publish:
-    # Everything or nothing.
+    # Everything or nothing, except for macOS.
     needs: [plan, test, build, image]
     if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
@@ -181,6 +194,10 @@ jobs:
     permissions:
       contents: write
       packages: write
+    concurrency: &one-at-a-time
+      # Only these short jobs take turns, not whole runs, as one may wait for a Mac for hours.
+      group: release-publish
+      queue: max
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       TAG: v${{ needs.plan.outputs.version }}
@@ -189,15 +206,18 @@ jobs:
       GH_REPO: ${{ github.repository }}
       PRERELEASE: ${{ needs.plan.outputs.prerelease }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          pattern: lilypad-*
+          # Never the Mac's, even if it is there already.
+          pattern: lilypad-{linux,windows}-*
           path: dist
           merge-multiple: true
-      - run: cd dist && sha256sum lilypad-* | tee SHA256SUMS
       - name: Attach to the release
         if: github.event_name == 'release'
-        run: cd dist && gh release upload "$TAG" lilypad-* SHA256SUMS --clobber
+        run: scripts/attach.sh dist/*
       - name: See again whether the release is possible
         if: github.event_name == 'workflow_dispatch'
         run: |
@@ -215,16 +235,50 @@ jobs:
             | select(.ref == "refs/tags/" + env.TAG and .object.sha != env.GITHUB_SHA) | .ref') ||
             fail "Could not look up the tags."
           [[ -z "$found" ]] || fail "There is a tag $TAG already, at another commit. Raise the version in Cargo.toml."
+      - name: See whether this is the newest version
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          # An older version may get here after a newer one, if its run had to be repeated.
+          tags=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[]
+            | select((.draft or .prerelease | not) and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))) | .tag_name') ||
+            fail "Could not look up the releases."
+          newest=$(printf '%s\n' "$tags" "$TAG" | sort -V | tail -1)
+          latest=false
+          if [[ "$PRERELEASE" != true && "$newest" == "$TAG" ]]; then latest=true; fi
+          echo "LATEST=$latest" | tee -a "$GITHUB_ENV"
       - name: Push the image
         run: |
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           tags=(-t "$IMAGE:$VERSION")
-          if [ "$PRERELEASE" != true ]; then tags+=(-t "$IMAGE:latest"); fi
-          docker buildx imagetools create "${tags[@]}" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
+          if [ "$LATEST" = true ]; then tags+=(-t "$IMAGE:latest"); fi
+          docker buildx imagetools create "${tags[@]}" "$IMAGE:$GITHUB_SHA-amd64" "$IMAGE:$GITHUB_SHA-arm64"
       # Last, so that a failure before it can be repeated.
       - name: Make the release
         if: github.event_name == 'workflow_dispatch'
         run: |
+          (cd dist && sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS")
           # A draft until all files are uploaded, so nobody sees a release without them.
-          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes --latest \
-            dist/lilypad-* dist/SHA256SUMS
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes --latest="$LATEST" \
+            "$RUNNER_TEMP/SHA256SUMS" dist/*
+
+  publish-mac:
+    needs: [plan, publish, mac]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # to attach the archive
+    concurrency: *one-at-a-time
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: lilypad-macos-universal
+          path: dist
+      - run: scripts/attach.sh dist/*

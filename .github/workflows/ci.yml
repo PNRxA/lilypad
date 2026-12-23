@@ -5,13 +5,19 @@ on:
     branches: [main]
   pull_request:
   workflow_call:
+    inputs:
+      skip-mac:
+        description: Leave out macOS, for a caller that tests it by itself
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Only pull requests: a run on main, or for a release, neither waits for another nor takes its place.
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -37,7 +43,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Without the input, as for a push, it is all three.
+        os: ${{ fromJSON(inputs.skip-mac && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "windows-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:

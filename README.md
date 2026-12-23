@@ -120,15 +120,17 @@ A release:
 2. On GitHub, open *Actions*, *Release*, *Run workflow*, and tick *publish*. Or run
    `gh workflow run release.yml -f publish=true`.
 
-The workflow builds and tests everything. If all of that succeeds, it pushes `ghcr.io/pnrxa/lilypad-server` and makes
-the tag and the release `vX.Y.Z`, with the programs and `SHA256SUMS`. Without *publish* it is a trial, and nothing is
-published.
+The workflow builds and tests everything. Once Linux and Windows have succeeded, it pushes
+`ghcr.io/pnrxa/lilypad-server` and makes the tag and the release `vX.Y.Z`, with the programs and `SHA256SUMS`. The
+programs for macOS are added when they are ready, which can take hours, as GitHub has few Macs. Without *publish* it is
+a trial, and nothing is published.
 
 Publishing a release on GitHub by hand, with the tag `vX.Y.Z`, still works: the workflow then attaches the programs to
 it and pushes the image. Prereleases can only be made that way.
 
-If something fails on the way, choose *Re-run failed jobs*. If `main` got a change to a workflow file in the meantime,
-GitHub may refuse to make the release; then start the workflow anew.
+If something fails on the way, choose *Re-run failed jobs*. If that was only macOS, it is repeated alone and nothing
+that is published changes. While a Mac is still awaited, GitHub offers this only after *Cancel workflow*. If `main` got
+a change to a workflow file in the meantime, GitHub may refuse to make the release; then start the workflow anew.
 
 ## Licence
 
