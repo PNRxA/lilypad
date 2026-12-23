@@ -921,6 +921,81 @@ async fn guests_come_in_while_the_directory_is_slow() {
     round_trip(joined(&mine, online(&hosting).await).await.1, b"back").await;
 }
 
+/// A guest whose program is gone from one moment to the next: nobody says goodbye.
+fn crash_as_a_guest(server: &Server, code: Code) {
+    let crash = || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let guest = runtime.block_on(async {
+            let (endpoint, connection) = stranger(server, code, QuicTransportConfig::default()).await;
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            let hello = serde_json::json!({"code": code, "game": "a", "version": "1"});
+            send.write_all(hello.to_string().as_bytes()).await.unwrap();
+            send.finish().unwrap();
+            recv.read_exact(&mut [0]).await.unwrap();
+            (endpoint, connection)
+        });
+        runtime.shutdown_background();
+        std::mem::forget(guest);
+    };
+    tokio::task::block_in_place(|| std::thread::scope(|s| s.spawn(crash).join().unwrap()));
+}
+
+/// Friends whose game has crashed get back into a full game before the lost connection times out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crashed_guest_makes_room() {
+    let server = serve(|_| {}).await;
+    let (target, _) = echo().await;
+    let lily = game(&server, "a", "1");
+    let hosting = lily.host(target, HostOptions { max_guests: 2, ..Default::default() });
+    let code = online(&hosting).await;
+    let (idle, addr) = joined(&lily, code).await;
+    crash_as_a_guest(&server, code);
+    assert_eq!(hosting.peers().len(), 2);
+    let back = loop {
+        assert_eq!(hosting.peers().len(), 2, "it only timed out");
+        let joining = lily.join(&code.to_string(), JoinOptions::default()).unwrap();
+        match timeout(Duration::from_secs(20), joining.connected()).await.expect("in time") {
+            Ok(_) => break joining,
+            Err(e) => assert_eq!(e, Error::HostFull),
+        }
+        sleep(Duration::from_millis(500)).await;
+    };
+    assert_eq!(hosting.peers().len(), 2);
+    round_trip(addr, b"not the one who only said nothing").await;
+
+    // Those who say nothing are left alone, however often somebody knocks.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20) {
+        assert_eq!(refused(&lily, code).await, Error::HostFull);
+        sleep(Duration::from_secs(1)).await;
+    }
+    for joining in [idle, back] {
+        assert!(matches!(joining.status(), JoinStatus::Connected { .. }));
+    }
+}
+
+/// On a thread of a runtime, where blocking on another one is not allowed.
+#[tokio::test]
+async fn shutting_down_works_anywhere_and_twice() {
+    let server = serve(|_| {}).await;
+    let (target, _) = echo().await;
+    let lily = game(&server, "a", "1");
+    let hosting = lily.host(target, HostOptions::default());
+    online(&hosting).await;
+    lily.shut_down(Duration::from_millis(1));
+    lily.shut_down(Duration::from_millis(500));
+    lily.shut_down(Duration::from_millis(500));
+    drop(lily);
+    let late = game(&server, "a", "1");
+    late.shut_down(Duration::from_secs(1));
+    let hosting = late.host(target, HostOptions::default());
+    let joining = late.join("0000-0000", JoinOptions::default()).unwrap();
+    let soon = Duration::from_secs(20);
+    assert!(timeout(soon, hosting.online()).await.unwrap().is_err());
+    assert!(timeout(soon, joining.connected()).await.unwrap().is_err());
+    timeout(soon, joining.ended()).await.unwrap();
+}
+
 async fn http(addr: SocketAddr, request: String) -> String {
     let mut tcp = TcpStream::connect(addr).await.unwrap();
     tcp.write_all(request.as_bytes()).await.unwrap();

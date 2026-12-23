@@ -31,6 +31,7 @@ mod host;
 mod join;
 mod net;
 mod peers;
+mod stay;
 mod tunnel;
 #[doc(hidden)]
 pub mod wire;
@@ -46,7 +47,8 @@ pub use wire::{Code, ServerAddr};
 use std::{
     future::Future,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, atomic::Ordering::Relaxed},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering::Relaxed},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 use tokio::runtime::Runtime;
@@ -54,6 +56,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 /// How long a dropped session may take to say goodbye in the background.
 const GOODBYE: Duration = Duration::from_secs(4);
+/// What `shut_down` keeps of its time for ending the threads. Usually it takes a few milliseconds.
+const THREADS: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -73,55 +77,102 @@ pub struct Lilypad {
 }
 
 pub(crate) struct Inner {
-    /// Only taken by `drop`.
-    runtime: Option<Runtime>,
+    /// Gone once it is being closed.
+    runtime: Mutex<Option<Runtime>>,
+    closing: Mutex<Option<JoinHandle<()>>>,
     tasks: TaskTracker,
     stop: CancellationToken,
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl Inner {
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
-        if let Some(rt) = &self.runtime {
+        // Without a runtime the task never runs. Everything that waits for it looks at `stop` as well.
+        if let Some(rt) = &*lock(&self.runtime) {
             self.tasks.spawn_on(task, rt.handle());
+        }
+    }
+
+    /// Ends everything on a thread of its own: this one may be drawing the game, or belong to another runtime, where
+    /// closing one is not allowed. Afterwards no thread is left, unless one is stuck in the operating system.
+    fn close(&self, goodbye: Duration) {
+        self.stop.cancel();
+        let Some(rt) = lock(&self.runtime).take() else { return };
+        let tasks = self.tasks.clone();
+        tasks.close();
+        let rt = Arc::new(Mutex::new(Some(rt)));
+        let mine = rt.clone();
+        let work = move || {
+            let start = Instant::now();
+            while !tasks.is_empty() && start.elapsed() < goodbye {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if let Some(rt) = lock(&mine).take() {
+                rt.shutdown_timeout(GOODBYE);
+            }
+        };
+        match std::thread::Builder::new().name("lilypad-close".into()).spawn(work) {
+            Ok(thread) => *lock(&self.closing) = Some(thread),
+            Err(_) => drop(lock(&rt).take().map(Runtime::shutdown_background)),
+        }
+    }
+
+    /// Until all threads have ended, but not longer than this.
+    fn wait(&self, until: Instant) {
+        loop {
+            {
+                let mut closing = lock(&self.closing);
+                match &*closing {
+                    None => return,
+                    Some(thread) if thread.is_finished() => {
+                        // What it still does itself takes no time.
+                        let _ = closing.take().map(JoinHandle::join);
+                        return;
+                    }
+                    Some(_) => {}
+                }
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(2)));
         }
     }
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        self.stop.cancel();
-        let (Some(rt), tasks) = (self.runtime.take(), self.tasks.clone()) else { return };
-        // Not here: this may be a frame of the game, or a thread of another runtime.
-        let wait = move || {
-            wait_for(&tasks, GOODBYE);
-            rt.shutdown_background();
-        };
-        let _ = std::thread::Builder::new().name("lilypad-close".into()).spawn(wait);
-    }
-}
-
-fn wait_for(tasks: &TaskTracker, at_most: Duration) {
-    let start = Instant::now();
-    while !tasks.is_empty() && start.elapsed() < at_most {
-        std::thread::sleep(Duration::from_millis(5));
+        self.close(GOODBYE);
     }
 }
 
 impl Lilypad {
     /// Starts two background threads. Asks nobody anything yet.
+    ///
+    /// If this is part of a library that is loaded at run time, such as a GDExtension, the library stays in memory
+    /// from now on until the program ends, as those threads need it.
     pub fn new(config: Config) -> Result<Lilypad, Error> {
         if !wire::valid_game(&config.game) || !wire::valid_version(&config.version) {
             return Err(Error::Local("bad game name or version".into()));
         }
         let directory = Arc::new(net::Directory::new(config.server.clone())?);
+        stay::stay_loaded();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("lilypad")
             .enable_all()
             .build()
             .map_err(|e| Error::Local(e.to_string()))?;
-        let inner =
-            Inner { runtime: Some(runtime), tasks: TaskTracker::new(), stop: CancellationToken::new() };
+        let inner = Inner {
+            runtime: Mutex::new(Some(runtime)),
+            closing: Mutex::default(),
+            tasks: TaskTracker::new(),
+            stop: CancellationToken::new(),
+        };
         Ok(Lilypad { inner: Arc::new(inner), directory, config, peers: PeerTable::default() })
     }
 
@@ -168,11 +219,17 @@ impl Lilypad {
         self.peers.clone()
     }
 
-    /// For the end of the program: closes everything and blocks until goodbyes are said, but not longer than
-    /// this. Half a second is plenty; without it guests notice only after some 30 seconds. What there is, and what is
-    /// hosted or joined later, has failed or ended from then on.
+    /// For the end of the program: closes everything, says goodbye, and ends the threads. Blocks until that is done, but
+    /// not longer than this. Half a second is plenty; without it guests notice only after some 30 seconds. What there
+    /// is, and what is hosted or joined later, has failed or ended from then on.
+    ///
+    /// What is not done in time goes on in the background for some seconds. That is safe, also if the library is
+    /// unloaded meanwhile. Works on any thread, and more than once.
     pub fn shut_down(&self, at_most: Duration) {
-        self.inner.stop.cancel();
-        wait_for(&self.inner.tasks, at_most);
+        let until = Instant::now() + at_most;
+        // Ending the threads takes some of it. Without any time there is no hurry.
+        let goodbye = if at_most.is_zero() { GOODBYE } else { at_most - (at_most / 3).min(THREADS) };
+        self.inner.close(goodbye);
+        self.inner.wait(until);
     }
 }

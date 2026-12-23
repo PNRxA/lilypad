@@ -31,3 +31,11 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+
+[dev-dependencies]
+libloading = "0.8"
+
+# For tests/unload.rs.
+[[example]]
+name = "plugin"
+crate-type = ["cdylib"]

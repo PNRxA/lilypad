@@ -99,6 +99,7 @@ impl Joining {
     pub async fn ended(&self) -> Error {
         match self.when(|s| matches!(s, State::Ended(_))).await {
             State::Ended(e) => e,
+            _ if self.stop.is_cancelled() => Error::shut_down(),
             _ => Error::HostGone,
         }
     }

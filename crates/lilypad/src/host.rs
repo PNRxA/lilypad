@@ -33,6 +33,15 @@ const BURST: u32 = 20;
 const PACE: Duration = Duration::from_millis(200);
 /// Guests that have not said hello yet. Beyond that the one who has been silent for the longest has to go.
 const WAITING: usize = 32;
+/// Both sides say something at least every 5 seconds. A guest whose program has crashed is on the list until the
+/// connection times out after 30. If the game is full, somebody who wants in need not wait for that.
+const TICK: Duration = Duration::from_secs(1);
+/// Ticks without a word: more than a guest who is well needs, and too many.
+const DOUBTFUL: u32 = 7;
+const GONE: u32 = 12;
+/// The newcomer waits this long before a guest has to go. If it was this computer that had no connection, the others
+/// are heard again by then. `HELLO_TIME` covers it all.
+const LAST_CHANCE: Duration = Duration::from_secs(5);
 /// Guests' keys remembered.
 const KNOWN: usize = 10_000;
 const HELLO_TIME: Duration = Duration::from_secs(10);
@@ -114,7 +123,7 @@ struct State {
     shown: watch::Sender<Shown>,
     renew: Notify,
     /// Taken before `shown` where both are needed.
-    guests: Mutex<HashMap<usize, Connection>>,
+    guests: Mutex<HashMap<usize, Seat>>,
 }
 
 impl State {
@@ -123,7 +132,7 @@ impl State {
             Shown { id: None, code: None, status: HostStatus::Starting, round: 0, renews: None, open: true };
         State { shown: watch::Sender::new(shown), renew: Notify::new(), guests: Mutex::default() }
     }
-    fn guests(&self) -> MutexGuard<'_, HashMap<usize, Connection>> {
+    fn guests(&self) -> MutexGuard<'_, HashMap<usize, Seat>> {
         self.guests.lock().unwrap_or_else(PoisonError::into_inner)
     }
     fn round(&self) -> u64 {
@@ -184,6 +193,50 @@ impl Porch {
     }
 }
 
+struct Seat {
+    conn: Connection,
+    /// Datagrams that had come from the guest by the last tick, and ticks since there was a new one.
+    heard: u64,
+    quiet: u32,
+}
+
+impl Seat {
+    fn new(conn: Connection) -> Seat {
+        Seat { heard: conn.stats().udp_rx.datagrams, conn, quiet: 0 }
+    }
+    /// Once per `TICK`. Counted, not timed: when this computer has been asleep, nobody could be heard.
+    fn tick(&mut self) {
+        let heard = self.conn.stats().udp_rx.datagrams;
+        self.quiet = if heard == self.heard { self.quiet + 1 } else { 0 };
+        self.heard = heard;
+    }
+    fn quiet(&self) -> u32 {
+        if self.conn.stats().udp_rx.datagrams == self.heard { self.quiet } else { 0 }
+    }
+}
+
+/// When the game is full: what becomes of the newcomer.
+#[derive(Debug, PartialEq)]
+enum Full {
+    /// Everybody is well.
+    Really,
+    /// Somebody may be gone. Soon we know.
+    Wait,
+    /// The one who has not been heard of for the longest is gone.
+    MakeRoom,
+}
+
+impl Full {
+    /// `quiet` is that of the quietest guest.
+    fn judge(quiet: u32, waited: Duration) -> Full {
+        match quiet {
+            0..DOUBTFUL => Full::Really,
+            GONE.. if waited >= LAST_CHANCE => Full::MakeRoom,
+            _ => Full::Wait,
+        }
+    }
+}
+
 /// A guest on the list, for as long as this value lives.
 struct Listed {
     state: Arc<State>,
@@ -233,7 +286,7 @@ impl Hosting {
 
     /// Everyone connected at the moment.
     pub fn peers(&self) -> Vec<Peer> {
-        self.state.guests().values().map(|c| self.peers.describe(c)).collect()
+        self.state.guests().values().map(|s| self.peers.describe(&s.conn)).collect()
     }
 
     /// Ends the connection of this guest, who is told so ([`Error::Kicked`]). False if there is no such guest.
@@ -242,10 +295,10 @@ impl Hosting {
     pub fn kick(&self, guest: PeerId) -> bool {
         let mut guests = self.state.guests();
         let before = guests.len();
-        guests.retain(|_, conn| {
-            let stays = conn.remote_id() != guest.0;
+        guests.retain(|_, seat| {
+            let stays = seat.conn.remote_id() != guest.0;
             if !stays {
-                conn.close(VarInt::from_u32(bye::KICKED), b"");
+                seat.conn.close(VarInt::from_u32(bye::KICKED), b"");
             }
             stays
         });
@@ -293,8 +346,11 @@ impl Hosting {
     /// Waits until friends can join. Works in any async runtime.
     pub async fn online(&self) -> Result<Code, Error> {
         let mut shown = self.state.shown.subscribe();
-        let settled =
-            shown.wait_for(|s| matches!(s.status, HostStatus::Online | HostStatus::Failed(_))).await;
+        let settled = shown.wait_for(|s| matches!(s.status, HostStatus::Online | HostStatus::Failed(_)));
+        // After `shut_down` there may be nobody left to say anything.
+        let Some(settled) = self.stop.run_until_cancelled(settled).await else {
+            return Err(Error::shut_down());
+        };
         match settled.as_deref() {
             Ok(Shown { status: HostStatus::Failed(e), .. }) => Err(e.clone()),
             _ if self.stop.is_cancelled() => Err(Error::shut_down()),
@@ -385,6 +441,8 @@ impl Host {
         let mut ask_again = false;
         let mut guests = JoinSet::new();
         let cut = CancellationToken::new();
+        let mut ticks = tokio::time::interval(TICK);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             match &registered.1 {
@@ -439,6 +497,7 @@ impl Host {
                     registered = (answer.0, answer.1.map(|r| r.code));
                 }
                 Some(_) = guests.join_next() => {}
+                _ = ticks.tick() => state.guests().values_mut().for_each(Seat::tick),
                 incoming = endpoint.accept() => {
                     let Some(incoming) = incoming else {
                         return Err(Error::Local("the network endpoint stopped".into()));
@@ -470,17 +529,18 @@ impl Host {
         }
 
         drop(asking);
-        let unlist = timeout(3 * DRAIN, host.directory.close(&key));
+        // The guests come first; the directory forgets the host by itself if it does not answer.
+        let unlist = timeout(DRAIN, host.directory.close(&key));
         let dismiss = async {
             let _ = timeout(DRAIN, host.drained(state)).await;
             cut.cancel();
-            for conn in state.guests().values() {
-                conn.close(VarInt::from_u32(bye::CLOSED), b"");
+            for seat in state.guests().values() {
+                seat.conn.close(VarInt::from_u32(bye::CLOSED), b"");
             }
+            guests.shutdown().await;
+            close(&endpoint).await;
         };
         let _ = tokio::join!(unlist, dismiss);
-        guests.shutdown().await;
-        close(&endpoint).await;
         Ok(())
     }
 
@@ -505,30 +565,48 @@ impl Host {
     ) -> Option<Listed> {
         let hello = recv.read_to_end(1024).await.ok();
         let hello = hello.and_then(|h| serde_json::from_slice::<Hello>(&h).ok());
+        let came = tokio::time::Instant::now();
+        // `None`: ask again soon.
         let enter = || {
-            let hello = hello.ok_or(bye::NONSENSE)?;
+            let hello = hello.as_ref().ok_or(Some(bye::NONSENSE))?;
             // Held until they are on the list, so that a change of code or doors counts at once.
             let mut guests = state.guests();
             let shown = state.shown.borrow();
             if hello.game != self.game {
-                Err(bye::GAME)
+                return Err(Some(bye::GAME));
             } else if Some(hello.code) != shown.code {
-                Err(bye::CODE)
+                return Err(Some(bye::CODE));
             } else if hello.version != self.version {
-                Err(bye::VERSION)
+                return Err(Some(bye::VERSION));
             } else if !shown.open {
-                Err(bye::NOT_NOW)
+                return Err(Some(bye::NOT_NOW));
             } else if guests.len() >= self.options.max_guests {
-                Err(bye::FULL)
-            } else {
-                guests.insert(conn.stable_id(), conn.clone());
-                Ok(())
+                let quietest = guests.iter().map(|(id, seat)| (seat.quiet(), *id)).max();
+                let (quiet, id) = quietest.ok_or(Some(bye::FULL))?;
+                match Full::judge(quiet, came.elapsed()) {
+                    Full::Really => return Err(Some(bye::FULL)),
+                    Full::Wait => return Err(None),
+                    Full::MakeRoom => {
+                        if let Some(seat) = guests.remove(&id) {
+                            tracing::info!("guest {} has been lost", PeerId(seat.conn.remote_id()));
+                            seat.conn.close(VarInt::from_u32(bye::CLOSED), b"");
+                        }
+                    }
+                }
             }
+            guests.insert(conn.stable_id(), Seat::new(conn.clone()));
+            Ok(())
         };
-        if let Err(code) = enter() {
-            let reason = if code == bye::VERSION { &*self.version } else { "" };
-            conn.close(VarInt::from_u32(code), reason.as_bytes());
-            return None;
+        while let Err(refused) = enter() {
+            if let Some(code) = refused {
+                let reason = if code == bye::VERSION { &*self.version } else { "" };
+                conn.close(VarInt::from_u32(code), reason.as_bytes());
+                return None;
+            }
+            tokio::select! {
+                _ = conn.closed() => return None,
+                _ = sleep(TICK / 4) => {}
+            }
         }
         // Whatever goes wrong from here on, this takes them off the list again.
         let guest = Listed { state, conn };
@@ -689,6 +767,19 @@ mod tests {
         task.abort();
         assert!(task.await.is_err());
         assert!(matches!(state.shown.borrow().status, HostStatus::Failed(_)));
+    }
+
+    #[test]
+    fn who_is_quiet_is_not_gone_yet() {
+        let wait = |s| Duration::from_secs(s);
+        // Keep-alives come every 5 seconds, so this is the rule for somebody who does nothing.
+        assert!((0..=6).all(|quiet| Full::judge(quiet, wait(60)) == Full::Really));
+        assert!((7..=11).all(|quiet| Full::judge(quiet, wait(60)) == Full::Wait));
+        assert_eq!(Full::judge(100, wait(0)), Full::Wait, "everybody has a last chance");
+        assert_eq!(Full::judge(12, wait(5)), Full::MakeRoom);
+        // It is decided before the newcomer's time is up.
+        let longest = TICK * (GONE - DOUBTFUL).max(LAST_CHANCE.as_secs() as u32);
+        assert!(longest + wait(3) < HELLO_TIME);
     }
 
     #[test]
