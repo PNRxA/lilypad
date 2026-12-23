@@ -3,6 +3,7 @@ name = "lilypad-server"
 description = "The one server that needs a forwarded port: join codes, address discovery and relay for lilypad"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 publish.workspace = true

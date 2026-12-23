@@ -127,7 +127,7 @@ jobs:
           done
           out/lilypad --version
           out/lilypad-server --version
-          cp README.md out/
+          cp README.md LICENSE out/
           if [ "$RUNNER_OS" = Windows ]; then
             (cd out && 7z a "../dist/lilypad-$VERSION-$PLATFORM.zip" .)
           else

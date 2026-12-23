@@ -3,6 +3,7 @@ name = "lilypad"
 description = "Host and join multiplayer games by code, without port forwarding"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 publish.workspace = true

@@ -6,6 +6,8 @@ COPY crates crates
 RUN cargo build --release --locked -p lilypad-server && mkdir /data
 
 FROM scratch
+LABEL org.opencontainers.image.licenses=MIT
+COPY LICENSE /LICENSE
 COPY --from=build /src/target/release/lilypad-server /lilypad-server
 COPY --from=build --chown=1000:1000 /data /data
 USER 1000:1000

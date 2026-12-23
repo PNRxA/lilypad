@@ -129,3 +129,7 @@ it and pushes the image. Prereleases can only be made that way.
 
 If something fails on the way, choose *Re-run failed jobs*. If `main` got a change to a workflow file in the meantime,
 GitHub may refuse to make the release; then start the workflow anew.
+
+## Licence
+
+[MIT](LICENSE)
