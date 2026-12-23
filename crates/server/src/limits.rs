@@ -125,11 +125,12 @@ mod tests {
 
     #[test]
     fn meters() {
-        let m = Meter::new(Rate { burst: 3, every: Duration::from_millis(50) });
+        // Slow enough that a busy computer does not earn a second one while it sleeps.
+        let m = Meter::new(Rate { burst: 3, every: Duration::from_secs(1) });
         let (a, b) = ("2001:db8:1:2::1".parse().unwrap(), "2001:db8:1:2:3::1".parse().unwrap());
         assert_eq!((0..6).filter(|i| m.take(if i % 2 == 0 { a } else { b })).count(), 3);
         assert!(m.take("192.0.2.1".parse().unwrap()));
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(1050));
         assert!(m.take(a) && !m.take(a));
     }
 
