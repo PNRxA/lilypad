@@ -825,7 +825,8 @@ async fn without_asking_the_router() {
 /// Those who had the code once still know the way to the host. They must not keep others from coming in.
 #[tokio::test(flavor = "multi_thread")]
 async fn silent_strangers_do_not_block_the_door() {
-    let server = serve(|_| {}).await;
+    // All of them have the same address here, and quick computers would run into the limit for one.
+    let server = serve(|c| c.limits.requests.burst = 1000).await;
     let (target, _) = echo().await;
     let lily = game(&server, "a", "1");
     let hosting = lily.host(target, HostOptions::default());
