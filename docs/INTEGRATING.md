@@ -17,7 +17,7 @@ Then see [your game](#each-game). Joining by address and LAN play stay as they a
 ## 1. The library
 
 ```toml
-lilypad = { git = "https://github.com/PNRxA/lilypad", tag = "v0.1.0" }
+lilypad = { git = "https://github.com/PNRxA/lilypad", tag = "v0.1.1" }
 ```
 
 * It runs on two threads of its own. Every call returns at once, so it can be used from `_process`.
@@ -71,7 +71,7 @@ let hosting = lily.host(guest_listener_addr, HostOptions { max_guests: 7, ..Defa
 
 | `hosting.status()` | Show |
 | --- | --- |
-| `Starting` | "Going online…" |
+| `Starting` | "Going online…"; also while a new code is on its way |
 | `Online` | the code, large, with a copy button: `hosting.code()` |
 | `Retrying(e)` | `e` and "Trying again…". The code stays valid; guests who are connected directly play on |
 | `Failed(e)` | `e`. It has given up. The game itself goes on; offer LAN play |
@@ -84,7 +84,41 @@ and `ping`.
 * **Closing:** stop the game server first, so its goodbye still reaches the guests, then drop `hosting`. When the
   program ends, call `lily.shut_down(Duration::from_millis(500))` last; without it guests wait for a timeout of some
   30 seconds. (Dropping alone is enough while the program goes on.)
-* Offer "Relay only" if you like: `relay_only: true` hides the player's IP address from the other side, and is slower.
+* **Addresses:** host and guest learn each other's IP addresses, not only the public one but **those of all network
+  interfaces, the local network and VPNs included**, whether the connection ends up direct or relayed. The host's are
+  sent as soon as somebody with the code connects. `relay_only: true` keeps a player's own ones from the other side, and
+  is slower. It does not keep the other side from sending theirs. Offer it as "Hide my IP address".
+
+### Removing guests
+
+| | |
+| --- | --- |
+| `hosting.kick(id)` | Ends this guest's connection. They see `Error::Kicked`: "The host removed you from the game." |
+| `hosting.set_open(false)` | Nobody new comes in; newcomers see `Error::HostNotOpen`. Those inside play on, but cannot come back if they lose their connection. `set_open(true)` opens again |
+| `hosting.new_code()?` | From this moment the old code lets nobody in; those inside play on. `code()` is `None` and `status()` is `Starting` until the new one is there, usually well under a second |
+
+`id` is `Peer::id`, from `hosting.peers()` or, for the connection of a certain player, from `peers.get(addr)` when it was
+accepted: remember it with the player.
+
+**A ban is a new code and then a kick**, in this order:
+
+```rust
+hosting.new_code()?;
+hosting.kick(id);
+```
+
+A kick alone lasts until they type the code again. Do not keep lists of banned `PeerId`s or `guest_ip`s: both are new
+every time somebody joins, so a list keeps out nobody. If your game has lasting player identities, ban those as well.
+
+`new_code()` returns an error at once, and leaves everything as it was, in two cases:
+
+* `Error::CodeIsPermanent`: hosts with an `identity` file. A dedicated server bans by what the game knows about players, or
+  gets another identity file and with it another code for everybody.
+* `Error::ServerTooOld`: **the lilypad server has to be 0.1.1 or later for this.** Kicking and closing work with any.
+  Then say that the code stays, kick, and offer `set_open(false)`.
+
+The server allows some 20 new codes at once and then one every 10 seconds. Guests with version 0.1.0 of the library are
+told "The host has closed the game or lost their connection" when they are kicked or find the doors closed.
 
 ## 4. Guests are not local
 
@@ -109,6 +143,13 @@ let guests: Who = Arc::new(move |addr| peers.guest_ip(addr)); // for the listene
 
 With a function the server crate does not need Lilypad.
 
+> [!CAUTION]
+> **Never trust `X-Forwarded-For` or similar headers on the guests' listener, even if the server trusts them on its normal
+> port.** A dedicated server behind a reverse proxy (`trust_proxy`, `--trusted-proxy`) takes the player's address from
+> that header. Lilypad is no such proxy: it passes on what the guest sends. A guest who sends `X-Forwarded-For: 127.0.0.1`
+> would then be local after all, or have a new address for every connection. Make the setting belong to the
+> listener, not to the server, with "no" for this one, whatever the configuration says.
+
 * `guest_ip` returns an address from 2001:db8::/32, which exists nowhere: another /64 for every guest, the same for all
   connections of one guest. Existing limits per address work with it. It is random, so guests cannot choose or work out
   theirs or anybody's, and it is never loopback, private or link-local.
@@ -120,7 +161,6 @@ With a function the server crate does not need Lilypad.
 * Call it when `accept` returns, not later. The table knows the guest by then, always; it forgets 10 minutes after the
   connection has ended.
 * `peers.get(addr)` returns the `Peer`: `id` (stays the same while that guest is connected), `route` and `ping`.
-* Keep `X-Forwarded-For` and similar untrusted on this listener: guests can send any header.
 
 Lilypad has limits itself: 16 connections at once and 5 new ones per second for each guest, and `max_guests`.
 
@@ -152,7 +192,8 @@ match lily.join(&typed, JoinOptions::default()) {
 | --- | --- |
 | `BadCode`, `CodeNotFound` | Typed wrong; nobody online with it |
 | `WrongGame`, `VersionMismatch { host }` | |
-| `HostFull`, `HostGone` | `HostGone` also ends a running game |
+| `HostFull`, `HostNotOpen` | |
+| `HostGone`, `Kicked` | Also end a running game. After `Kicked` do not join again by yourself |
 | `TimedOut` | The host is registered but does not answer |
 | `ServerUnreachable`, `ServerNotTrusted`, `ServerFull`, `TooManyAttempts`, `BadServerAddress` | About the lilypad server |
 | `Local(text)` | Something on this computer; technical |
@@ -197,6 +238,8 @@ hold up the start for it: the normal port has to work regardless. Log `hosting.s
 Until a server has this, `lilypad host --port 7777 --identity lilypad.key` next to it does the same without a change, but
 without step 4: all guests share the exemptions of loopback. Never do that with a server in solo mode.
 
+Reverse proxy settings must not apply to the guests' listener: see the warning in [step 4](#4-guests-are-not-local).
+
 ## 8. Testing
 
 ```sh
@@ -212,7 +255,7 @@ host --port …` or `join CODE` can stand in for either side. In Rust tests, `li
 
 Try by hand: a wrong code; no `LILYPAD_SERVER`; the lilypad server stopped before hosting, and during a game (goes on if
 direct; new guests get in again when it is back, with the same code); the host leaving; the host's program killed;
-another protocol version; a full game.
+another protocol version; a full game; a kick, and the kicked player typing the old code after a new one.
 
 ### Required tests
 
@@ -220,6 +263,7 @@ another protocol version; a full game.
    `lily.host` and `lily.join`, not with a made-up address. The local player still has them.
 2. A connection to the guests' listener that does not come from Lilypad gets none either.
 3. A client that joined by code does nothing it only does for servers on its own computer.
+4. If the server can trust a proxy: with that switched on, a guest who sends `X-Forwarded-For: 127.0.0.1` is still a guest.
 
 ## Each game
 
@@ -285,16 +329,18 @@ and the speed of a world they are alone in; whatever the host may do in future, 
 
 ### Tumblefire
 
-* `crates/server/src/lib.rs`, `serve_until(listener, ServerConfig, shutdown)`: the only use of the address is
-  `connection::run(stream, peer.ip(), &rooms)`. `limits::identify` returns `None` for loopback, so guests would have no
-  limits on connections or on guessing room codes. With `guest_ip` they are counted one by one.
-* It makes its own `Rooms`, so a second call is a second server. For host and guests to meet, accept from two listeners in
-  one `serve_until`, or let the host join through the guests' listener as well (it has no special rights to lose).
+* The server uses the address of a connection in two places: `Door::arrive` (how many connections, and how fast) and
+  `connection::run` (guessing room codes and the like). Both need the address from `who`: replace it once, right after
+  `accept`, and pass on nothing else. `limits::identify` returns `None` for loopback, so guests would have no limits.
+* A server has one `Door` and one `Rooms`. A second `serve_until` would make another of each, and host and guests would
+  not meet. Accept from both listeners in one server, sharing the two.
 * The client crate does not contain the server yet: add `tumblefire-server` and run
   `serve_until` on a thread with a tokio runtime.
 * Guests need the room code too: see Tusk & Tide. Version: `PROTOCOL_VERSION`.
 
 ### Co-op Action RPG
+
+**Written before the server stored worlds (protocol 23); where this differs from the game's code, the code is right.**
 
 * `crates/server/src/lib.rs`, `serve_with(listener, shutdown, Limits { max_connections })`: the address is used in the log
   only, and there are no limits per address or rights for local players. Nothing has to change there for safety, and one
