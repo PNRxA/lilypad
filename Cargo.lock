@@ -1660,7 +1660,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "lilypad"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "data-encoding",
  "iroh",
@@ -1676,7 +1676,7 @@ dependencies = [
 
 [[package]]
 name = "lilypad-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1687,7 +1687,7 @@ dependencies = [
 
 [[package]]
 name = "lilypad-server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "blake3",
