@@ -353,8 +353,10 @@ async fn broken_connections_break_on_the_other_side() {
 
     // No game server at all.
     drop(listener);
-    let mut guest = TcpStream::connect(addr).await.unwrap();
-    assert!(timeout(Duration::from_secs(5), guest.read_u8()).await.unwrap().is_err());
+    // The reset may come before `connect` returns, which then reports it.
+    let attempt = async { TcpStream::connect(addr).await?.read_u8().await };
+    let error = timeout(Duration::from_secs(5), attempt).await.unwrap().unwrap_err();
+    assert_ne!(error.kind(), std::io::ErrorKind::ConnectionRefused, "the guest's side still listens");
 }
 
 /// What the game server says while closing still arrives.
