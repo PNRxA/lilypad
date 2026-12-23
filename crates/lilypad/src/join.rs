@@ -1,0 +1,231 @@
+use crate::{
+    Error, Route,
+    host::{Hello, bye, close},
+    net::Directory,
+    peers::route,
+    tunnel::pump,
+    wire::{Code, Join},
+};
+use iroh::{
+    Endpoint, EndpointAddr, SecretKey,
+    endpoint::{Connection, ConnectionError, VarInt},
+};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{net::TcpListener, sync::watch, task::JoinSet, time::timeout};
+use tokio_util::sync::CancellationToken;
+
+/// From finding the host to its welcome.
+const CONNECT_TIME: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JoinOptions {
+    /// Never connect directly, so the host does not see this computer's address. Slower.
+    pub relay_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JoinStatus {
+    Connecting,
+    Connected {
+        /// Connect to this as if the game server ran on this computer.
+        addr: SocketAddr,
+        route: Route,
+        /// Round trip to the host's computer.
+        ping: Duration,
+    },
+    /// It did not work, or it is over. Join again with the same code to try again.
+    Ended(Error),
+}
+
+#[derive(Clone)]
+enum State {
+    Connecting,
+    Connected(SocketAddr, Connection),
+    Ended(Error),
+}
+
+/// A way to a friend's game. Dropping it closes the connection.
+pub struct Joining {
+    state: watch::Receiver<State>,
+    stop: CancellationToken,
+    _running: Arc<crate::Inner>,
+}
+
+impl Joining {
+    pub fn status(&self) -> JoinStatus {
+        match &*self.state.borrow() {
+            State::Connecting => JoinStatus::Connecting,
+            State::Connected(addr, conn) => {
+                let (route, ping) = route(conn);
+                JoinStatus::Connected { addr: *addr, route, ping }
+            }
+            State::Ended(e) => JoinStatus::Ended(e.clone()),
+        }
+    }
+
+    /// `ws://127.0.0.1:<port>/`, once connected.
+    pub fn url(&self) -> Option<String> {
+        match self.status() {
+            JoinStatus::Connected { addr, .. } => Some(format!("ws://{addr}/")),
+            _ => None,
+        }
+    }
+
+    /// Waits for the address to connect to. Works in any async runtime.
+    pub async fn connected(&self) -> Result<SocketAddr, Error> {
+        match self.when(|s| !matches!(s, State::Connecting)).await {
+            State::Connected(addr, _) => Ok(addr),
+            State::Ended(e) => Err(e),
+            State::Connecting => Err(Error::TimedOut),
+        }
+    }
+
+    /// Waits until it is over and says why. Works in any async runtime.
+    pub async fn ended(&self) -> Error {
+        match self.when(|s| matches!(s, State::Ended(_))).await {
+            State::Ended(e) => e,
+            _ => Error::HostGone,
+        }
+    }
+
+    async fn when(&self, settled: impl Fn(&State) -> bool) -> State {
+        let mut state = self.state.clone();
+        let now = state.wait_for(|s| settled(s)).await.map(|s| s.clone());
+        now.unwrap_or_else(|_| self.state.borrow().clone())
+    }
+
+    /// The same as dropping it.
+    pub fn close(self) {}
+}
+
+impl Drop for Joining {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+pub(crate) struct Guest {
+    pub directory: Arc<Directory>,
+    pub game: String,
+    pub version: String,
+    pub code: Code,
+    pub options: JoinOptions,
+}
+
+impl Guest {
+    pub fn start(self, running: Arc<crate::Inner>) -> Joining {
+        let (tell, state) = watch::channel(State::Connecting);
+        let stop = running.stop.child_token();
+        let token = stop.clone();
+        running.spawn(async move {
+            let end = self.run(&tell, token).await;
+            tell.send_replace(State::Ended(end));
+        });
+        Joining { state, stop, _running: running }
+    }
+
+    async fn run(self, tell: &watch::Sender<State>, stop: CancellationToken) -> Error {
+        let key = SecretKey::generate();
+        let request = Join { guest: key.public(), game: self.game, version: self.version, code: self.code };
+        let found = tokio::select! {
+            _ = stop.cancelled() => return Error::HostGone,
+            found = self.directory.join(&request) => match found {
+                Ok(found) => found,
+                Err(e) => return e,
+            },
+        };
+        let endpoint = match self.directory.endpoint(key, &found.relay, self.options.relay_only).await {
+            Ok(endpoint) => endpoint,
+            Err(e) => return e,
+        };
+        let session = async {
+            let relay = self.directory.relay(&found.relay)?;
+            let host = EndpointAddr::new(found.host).with_relay_url(relay.url.clone());
+            let hello = Hello { code: request.code, game: request.game, version: request.version };
+            let conn = timeout(CONNECT_TIME, knock(&endpoint, host, &hello));
+            let conn = conn.await.map_err(|_| Error::TimedOut)??;
+            let local = |e: std::io::Error| Error::Local(e.to_string());
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.map_err(local)?;
+            let addr = listener.local_addr().map_err(local)?;
+            tell.send_replace(State::Connected(addr, conn.clone()));
+            Ok(forward(listener, conn).await)
+        };
+        let end = tokio::select! {
+            _ = stop.cancelled() => Error::HostGone,
+            end = session => end.unwrap_or_else(|e| e),
+        };
+        close(&endpoint).await;
+        end
+    }
+}
+
+/// Connects and introduces itself. The connection is to the owner of the host's key or to nobody.
+async fn knock(endpoint: &Endpoint, host: EndpointAddr, hello: &Hello) -> Result<Connection, Error> {
+    let conn = endpoint.connect(host, crate::wire::ALPN).await.map_err(|e| {
+        tracing::debug!("connect: {e:?}");
+        Error::TimedOut
+    })?;
+    let greeting = async {
+        let (mut send, mut recv) = conn.open_bi().await.ok()?;
+        send.write_all(&serde_json::to_vec(hello).ok()?).await.ok()?;
+        send.finish().ok()?;
+        recv.read_exact(&mut [0]).await.ok()
+    };
+    match greeting.await {
+        Some(()) => Ok(conn),
+        None => Err(farewell(conn.closed().await)),
+    }
+}
+
+async fn forward(listener: TcpListener, conn: Connection) -> Error {
+    let mut tunnels = JoinSet::new();
+    loop {
+        tokio::select! {
+            end = conn.closed() => {
+                // Whatever has arrived already still goes to the game.
+                let rest = async { while tunnels.join_next().await.is_some() {} };
+                let _ = timeout(Duration::from_secs(1), rest).await;
+                return farewell(end);
+            }
+            Some(_) = tunnels.join_next() => {}
+            tcp = listener.accept() => match tcp {
+                Ok((tcp, _)) => {
+                    let conn = conn.clone();
+                    tunnels.spawn(async move {
+                        let Ok((mut send, recv)) = conn.open_bi().await else { return };
+                        // The host hears of a stream only when there is something in it, and in some games
+                        // the server speaks first.
+                        if send.write_all(&[0]).await.is_ok() {
+                            pump(tcp, send, recv).await;
+                        }
+                    });
+                }
+                Err(e) => {
+                    tracing::debug!("accept: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+}
+
+fn farewell(end: ConnectionError) -> Error {
+    tracing::debug!("connection ended: {end:?}");
+    let ConnectionError::ApplicationClosed(end) = end else { return Error::HostGone };
+    let is = |code: u32| end.error_code == VarInt::from_u32(code);
+    if is(bye::FULL) {
+        Error::HostFull
+    } else if is(bye::GAME) {
+        Error::WrongGame
+    } else if is(bye::VERSION) {
+        Error::VersionMismatch { host: String::from_utf8_lossy(&end.reason).chars().take(48).collect() }
+    } else if is(bye::CODE) {
+        Error::CodeNotFound
+    } else {
+        Error::HostGone
+    }
+}

@@ -1,0 +1,324 @@
+//! What games and server say to each other. Shared with `lilypad-server`; see docs/PROTOCOL.md.
+
+use crate::Error;
+use data_encoding::{BASE32_NOPAD, HEXLOWER};
+use iroh::{EndpointId, SecretKey, Signature};
+use serde::{Deserialize, Serialize};
+use std::{fmt, str::FromStr, time::Duration};
+
+/// "LILY" on a telephone.
+pub const DEFAULT_PORT: u16 = 5459;
+pub const REGISTER: &str = "/v1/register";
+pub const CLOSE: &str = "/v1/close";
+pub const JOIN: &str = "/v1/join";
+/// Largest request or answer.
+pub const MAX_BODY: usize = 4096;
+/// How often a host says it is still there, and how long it is remembered without doing so.
+pub const HEARTBEAT: Duration = Duration::from_secs(20);
+pub const FORGET: Duration = Duration::from_secs(70);
+
+/// The game protocol between host and guest.
+pub const ALPN: &[u8] = b"lilypad/1";
+
+/// Address of a lilypad server: `host[:port][/pin]`.
+///
+/// The pin is the server's public key. Without one the server must have a certificate that browsers accept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerAddr {
+    /// A name, an IPv4 address or an IPv6 address in brackets.
+    pub host: String,
+    pub port: u16,
+    pub pin: Option<[u8; 32]>,
+}
+
+impl FromStr for ServerAddr {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        let (place, pin) = match s.trim().split_once('/') {
+            Some((place, pin)) => (place, Some(pin)),
+            None => (s.trim(), None),
+        };
+        let pin = match pin {
+            None => None,
+            Some(p) => Some(
+                BASE32_NOPAD
+                    .decode(p.to_ascii_uppercase().as_bytes())
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or(Error::BadServerAddress)?,
+            ),
+        };
+        let (host, port) = match place.rsplit_once(':') {
+            Some((host, port)) if !port.ends_with(']') => {
+                (host, port.parse().ok().filter(|p| *p != 0).ok_or(Error::BadServerAddress)?)
+            }
+            _ => (place, DEFAULT_PORT),
+        };
+        let fits = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            Some(v6) => v6.parse::<std::net::Ipv6Addr>().is_ok(),
+            None => {
+                !host.is_empty()
+                    && host.len() <= 253
+                    && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            }
+        };
+        if !fits {
+            return Err(Error::BadServerAddress);
+        }
+        Ok(ServerAddr { host: host.to_ascii_lowercase(), port, pin })
+    }
+}
+
+impl fmt::Display for ServerAddr {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}:{}", self.host, self.port)?;
+        self.pin.map_or(Ok(()), |pin| write!(f, "/{}", BASE32_NOPAD.encode(&pin).to_ascii_lowercase()))
+    }
+}
+
+/// No I, L, O or U; what people type instead of the first three is understood.
+const LETTERS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const CODE_LEN: usize = 8;
+
+/// A join code such as `7K3M-QX9D`. Typing is forgiving: case, spaces and dashes do not matter.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub struct Code([u8; CODE_LEN]);
+
+impl Code {
+    /// 40 bits of a hash.
+    pub fn from_hash(hash: &[u8; 32]) -> Code {
+        let bits = hash[..5].iter().fold(0u64, |n, b| n << 8 | *b as u64);
+        Code(std::array::from_fn(|i| LETTERS[(bits >> (5 * i) & 31) as usize]))
+    }
+}
+
+impl FromStr for Code {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        let mut code = [0; CODE_LEN];
+        let mut n = 0;
+        for c in s
+            .chars()
+            .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '\u{2010}'..='\u{2015}' | '_' | '.'))
+        {
+            let c = match c.to_ascii_uppercase() {
+                'O' => '0',
+                'I' | 'L' => '1',
+                'U' => 'V',
+                c => c,
+            };
+            *code.get_mut(n).ok_or(Error::BadCode)? =
+                u8::try_from(c).ok().filter(|c| LETTERS.contains(c)).ok_or(Error::BadCode)?;
+            n += 1;
+        }
+        if n == CODE_LEN { Ok(Code(code)) } else { Err(Error::BadCode) }
+    }
+}
+
+impl TryFrom<String> for Code {
+    type Error = Error;
+    fn try_from(s: String) -> Result<Self, Error> {
+        s.parse()
+    }
+}
+
+impl From<Code> for String {
+    fn from(c: Code) -> String {
+        c.to_string()
+    }
+}
+
+impl fmt::Display for Code {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let (a, b) = self.0.split_at(CODE_LEN / 2);
+        write!(f, "{}-{}", String::from_utf8_lossy(a), String::from_utf8_lossy(b))
+    }
+}
+
+/// Codes are secrets of a sort, and structs get logged.
+impl fmt::Debug for Code {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("Code(..)")
+    }
+}
+
+/// Names that games may have: short, lower case, nothing that needs escaping.
+pub fn valid_game(s: &str) -> bool {
+    (1..=48).contains(&s.len())
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b))
+}
+
+pub fn valid_version(s: &str) -> bool {
+    (1..=48).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Puts a game online, or says that it still is. Signed with the host's key.
+#[derive(Serialize, Deserialize)]
+pub struct Register {
+    pub host: EndpointId,
+    pub game: String,
+    pub version: String,
+    /// The host has a permanent key: hold its code for it while it is offline.
+    pub keep: bool,
+    /// The server's clock, in seconds. Hosts learn it from [`Refusal::Clock`].
+    pub time: u64,
+    pub sig: String,
+}
+
+/// Takes it offline.
+#[derive(Serialize, Deserialize)]
+pub struct Close {
+    pub host: EndpointId,
+    pub time: u64,
+    pub sig: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Join {
+    pub guest: EndpointId,
+    pub game: String,
+    pub version: String,
+    pub code: Code,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Registered {
+    pub code: Code,
+    pub relay: Admission,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Found {
+    pub host: EndpointId,
+    pub relay: Admission,
+}
+
+/// What it takes to use the relay.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Admission {
+    /// Good for one endpoint key and a limited time.
+    pub token: String,
+    /// Where the server answers address discovery over QUIC.
+    pub udp_port: u16,
+    /// The key it uses there.
+    pub udp_key: EndpointId,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "error", rename_all = "snake_case")]
+pub enum Refusal {
+    /// The request is too old or from the future. This is the time here.
+    Clock {
+        now: u64,
+    },
+    NotFound,
+    WrongGame,
+    Version {
+        host: String,
+    },
+    TooMany,
+    Full,
+    Invalid,
+}
+
+impl Register {
+    pub fn new(key: &SecretKey, game: &str, version: &str, keep: bool, time: u64) -> Self {
+        let (host, game, version) = (key.public(), game.to_string(), version.to_string());
+        let sig = sign(key, &Self::message(&host, &game, &version, keep, time));
+        Register { host, game, version, keep, time, sig }
+    }
+    pub fn is_genuine(&self) -> bool {
+        verify(
+            &self.host,
+            &Self::message(&self.host, &self.game, &self.version, self.keep, self.time),
+            &self.sig,
+        )
+    }
+    fn message(host: &EndpointId, game: &str, version: &str, keep: bool, time: u64) -> String {
+        format!("lilypad/1 register\n{host}\n{game}\n{version}\n{keep}\n{time}")
+    }
+}
+
+impl Close {
+    pub fn new(key: &SecretKey, time: u64) -> Self {
+        let host = key.public();
+        Close { host, time, sig: sign(key, &Self::message(&host, time)) }
+    }
+    pub fn is_genuine(&self) -> bool {
+        verify(&self.host, &Self::message(&self.host, self.time), &self.sig)
+    }
+    fn message(host: &EndpointId, time: u64) -> String {
+        format!("lilypad/1 close\n{host}\n{time}")
+    }
+}
+
+fn sign(key: &SecretKey, message: &str) -> String {
+    HEXLOWER.encode(&key.sign(message.as_bytes()).to_bytes())
+}
+
+fn verify(key: &EndpointId, message: &str, sig: &str) -> bool {
+    let sig = HEXLOWER.decode(sig.as_bytes()).ok().and_then(|s| s.try_into().ok());
+    sig.is_some_and(|s| key.verify(message.as_bytes(), &Signature::from_bytes(&s)).is_ok())
+}
+
+pub fn unix_time() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_forgive_typing() {
+        let code = Code::from_hash(&[0xa7; 32]);
+        let shown = code.to_string();
+        assert_eq!(shown.len(), 9);
+        for typed in [
+            shown.clone(),
+            shown.to_lowercase(),
+            shown.replace('-', " "),
+            format!("  {}\n", shown.replace('-', "")),
+        ] {
+            assert_eq!(typed.parse::<Code>().unwrap(), code, "{typed}");
+        }
+        assert_eq!("oil1-uuuu".parse::<Code>().unwrap().to_string(), "0111-VVVV");
+        for bad in ["", "ABC", "ABCD-EFG!", "ABCD-EFGHJ", "ABCD-EFGé"] {
+            assert!(bad.parse::<Code>().is_err(), "{bad}");
+        }
+        assert!(!format!("{code:?}").contains(&shown));
+    }
+
+    #[test]
+    fn addresses() {
+        let pin = [7; 32];
+        let full = ServerAddr { host: "lily.example.net".into(), port: 1234, pin: Some(pin) };
+        assert_eq!(full.to_string().parse::<ServerAddr>().unwrap(), full);
+        assert_eq!(full.to_string().split_once('/').unwrap().1.len(), 52);
+        let short: ServerAddr = " Lily.example.net ".parse().unwrap();
+        assert_eq!((short.host.as_str(), short.port, short.pin), ("lily.example.net", DEFAULT_PORT, None));
+        let v6: ServerAddr = "[2001:db8::1]".parse().unwrap();
+        assert_eq!((v6.host.as_str(), v6.port), ("[2001:db8::1]", DEFAULT_PORT));
+        assert_eq!("[::1]:9".parse::<ServerAddr>().unwrap().port, 9);
+        for bad in ["", "a:b", "a:0", "a/short", "2001:db8::1", "[x]", "a b", "http://a", "a:1/"] {
+            assert!(bad.parse::<ServerAddr>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn registrations_are_signed() {
+        let key = SecretKey::generate();
+        let mut r = Register::new(&key, "tumblefire", "14", false, 5);
+        assert!(r.is_genuine());
+        r.keep = true;
+        assert!(!r.is_genuine());
+        r = Register::new(&key, "tumblefire", "14", false, 5);
+        r.version = "15".into();
+        assert!(!r.is_genuine());
+        let mut c = Close::new(&key, 5);
+        assert!(c.is_genuine());
+        c.host = SecretKey::generate().public();
+        assert!(!c.is_genuine());
+    }
+}
