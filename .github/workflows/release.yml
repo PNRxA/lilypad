@@ -1,0 +1,167 @@
+# Publishing a release on GitHub builds everything, attaches it to that release and pushes the container image.
+# "Run workflow" is a trial: the same builds, as artifacts of the run, and nothing is published.
+# The tag has to be vX.Y.Z with the version in Cargo.toml.
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  IMAGE: ghcr.io/pnrxa/lilypad-server
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: plan
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_EVENT_NAME" = release ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, but Cargo.toml says $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Static, so it runs on any distribution.
+          - { platform: linux-x86_64, os: ubuntu-latest, targets: x86_64-unknown-linux-musl }
+          - { platform: linux-arm64, os: ubuntu-24.04-arm, targets: aarch64-unknown-linux-musl }
+          - { platform: windows-x86_64, os: windows-latest, targets: x86_64-pc-windows-msvc }
+          - { platform: macos-universal, os: macos-latest, targets: "aarch64-apple-darwin x86_64-apple-darwin" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+      TARGETS: ${{ matrix.targets }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.0
+      - run: rustup target add $TARGETS
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      # Without this, people would have to install the Visual C++ runtime.
+      - if: runner.os == 'Windows'
+        run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+      - name: Build
+        run: |
+          mkdir -p out dist
+          for t in $TARGETS; do cargo build --release --locked --target "$t" -p lilypad-cli -p lilypad-server; done
+          for name in lilypad lilypad-server; do
+            case "$RUNNER_OS" in
+              macOS) lipo -create -output "out/$name" target/*-apple-darwin/release/"$name" ;;
+              Windows) cp "target/$TARGETS/release/$name.exe" out/ ;;
+              *) cp "target/$TARGETS/release/$name" out/ ;;
+            esac
+          done
+          out/lilypad --version
+          out/lilypad-server --version
+          cp README.md out/
+          if [ "$RUNNER_OS" = Windows ]; then
+            (cd out && 7z a "../dist/lilypad-$VERSION-$PLATFORM.zip" .)
+          else
+            tar -C out -czf "dist/lilypad-$VERSION-$PLATFORM.tar.gz" .
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lilypad-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  image:
+    needs: [plan, test]
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, os: ubuntu-latest }
+          - { arch: arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ needs.plan.outputs.version }}-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: docker build -t "$IMAGE:$TAG" --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+      - name: Try it
+        run: |
+          docker run -d --name try --read-only --cap-drop ALL -v try:/data "$IMAGE:$TAG"
+          for _ in $(seq 20); do docker exec try /lilypad-server health && exit; sleep 1; done
+          docker logs try
+          exit 1
+      - if: github.event_name == 'release'
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$TAG"
+
+  publish:
+    # Everything or nothing.
+    needs: [plan, test, build, image]
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PRERELEASE: ${{ github.event.release.prerelease }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: lilypad-*
+          path: dist
+          merge-multiple: true
+      - run: |
+          cd dist
+          sha256sum lilypad-* | tee SHA256SUMS
+          gh release upload "$GITHUB_REF_NAME" lilypad-* SHA256SUMS --clobber
+      - run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          tags=(-t "$IMAGE:$VERSION")
+          if [ "$PRERELEASE" != true ]; then tags+=(-t "$IMAGE:latest"); fi
+          docker buildx imagetools create "${tags[@]}" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
