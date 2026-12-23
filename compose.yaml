@@ -1,0 +1,21 @@
+services:
+  lilypad:
+    image: ghcr.io/pnrxa/lilypad-server:latest
+    restart: unless-stopped
+    ports:
+      # Forward both in the router, to the same port of this computer.
+      - "5459:5459/tcp"
+      - "5459:5459/udp"
+    environment:
+      # Your DDNS name or public IP address. Only used to print the address for games in the log.
+      LILYPAD_PUBLIC_HOST: YOUR-HOST
+    volumes:
+      # The key of the server and the codes of dedicated servers. Back it up: see the README.
+      - lilypad:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 10s
+
+volumes:
+  lilypad:
