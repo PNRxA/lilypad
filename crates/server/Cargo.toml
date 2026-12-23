@@ -1,0 +1,32 @@
+[package]
+name = "lilypad-server"
+description = "The one server that needs a forwarded port: join codes, address discovery and relay for lilypad"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+bytes = "1"
+clap.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+iroh.workspace = true
+iroh-relay = { version = "1.7", default-features = false, features = ["server"] }
+lilypad.workspace = true
+noq = { version = "1.7", default-features = false, features = ["runtime-tokio", "rustls", "ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+rustls.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+

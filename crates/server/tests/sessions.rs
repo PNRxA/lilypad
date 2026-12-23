@@ -1,0 +1,516 @@
+//! The library against a real server, all on this computer.
+
+use iroh::{Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, endpoint::presets};
+use iroh_relay::{RelayQuicConfig, tls::CaTlsConfig};
+use lilypad::{
+    Code, Config, Error, HostOptions, HostStatus, Hosting, JoinOptions, JoinStatus, Joining, Lilypad, Route,
+};
+use lilypad_server::{Limits, Rate, Server};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time::{sleep, timeout},
+};
+
+const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
+
+fn config(port: u16) -> lilypad_server::Config {
+    lilypad_server::Config::new((LOCAL, port).into(), SecretKey::from_bytes(&[5; 32]))
+}
+
+/// On a port that is free for both TCP and UDP.
+async fn serve(change: impl Fn(&mut lilypad_server::Config)) -> Server {
+    for _ in 0..20 {
+        let mut c = config(0);
+        change(&mut c);
+        if let Ok(s) = Server::start(c).await {
+            return s;
+        }
+    }
+    panic!("no port is free");
+}
+
+fn game(server: &Server, name: &str, version: &str) -> Lilypad {
+    let server = server.address("127.0.0.1");
+    Lilypad::new(Config { server, game: name.into(), version: version.into() }).unwrap()
+}
+
+/// Sends back what it gets until the other side is done, then says goodbye and closes.
+async fn echo() -> (SocketAddr, Arc<Mutex<Vec<SocketAddr>>>) {
+    let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let list = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, from)) = listener.accept().await {
+            list.lock().unwrap().push(from);
+            tokio::spawn(async move {
+                let (mut r, mut w) = tcp.split();
+                tokio::io::copy(&mut r, &mut w).await?;
+                w.write_all(b"bye").await
+            });
+        }
+    });
+    (addr, seen)
+}
+
+async fn online(hosting: &Hosting) -> Code {
+    timeout(Duration::from_secs(20), hosting.online()).await.expect("in time").expect("online")
+}
+
+async fn joined(lily: &Lilypad, code: impl ToString) -> (Joining, SocketAddr) {
+    let joining = lily.join(&code.to_string(), JoinOptions::default()).unwrap();
+    let addr = timeout(Duration::from_secs(20), joining.connected()).await.expect("in time").expect("joined");
+    (joining, addr)
+}
+
+async fn refused(lily: &Lilypad, code: impl ToString) -> Error {
+    let joining = lily.join(&code.to_string(), JoinOptions::default()).unwrap();
+    timeout(Duration::from_secs(20), joining.connected()).await.expect("in time").expect_err("refused")
+}
+
+async fn round_trip(addr: SocketAddr, what: &[u8]) {
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    tcp.write_all(what).await.unwrap();
+    let mut back = vec![0; what.len()];
+    timeout(Duration::from_secs(5), tcp.read_exact(&mut back)).await.expect("in time").unwrap();
+    assert_eq!(back, what);
+}
+
+async fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !f() {
+        assert!(start.elapsed() < Duration::from_secs(40), "still waiting for: {what}");
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_and_join() {
+    let server = serve(|_| {}).await;
+    let (target, seen) = echo().await;
+    let (host, guest) = (game(&server, "a", "1"), game(&server, "a", "1"));
+    let hosting = host.host(target, HostOptions::default());
+    assert_eq!(hosting.code(), None);
+    let code = online(&hosting).await;
+
+    let (joining, addr) = joined(&guest, code.to_string().to_lowercase().replace('-', " ")).await;
+    assert!(addr.ip().is_loopback());
+    round_trip(addr, b"hello").await;
+
+    // The game server can tell the guest from somebody at this computer.
+    let from = seen.lock().unwrap()[0];
+    assert!(from.ip().is_loopback());
+    let peer = host.peers().get(from).expect("a guest");
+    assert_eq!(peer.id, hosting.peers()[0].id);
+    let mapped = SocketAddr::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), from.port());
+    assert_eq!(host.peers().ip(mapped), peer.stand_in_ip());
+    assert!(!peer.stand_in_ip().is_loopback());
+    let myself = TcpStream::connect(target).await.unwrap().local_addr().unwrap();
+    assert_eq!((host.peers().get(myself), host.peers().ip(myself)), (None, myself.ip()));
+
+    until("a direct route", || {
+        matches!(joining.status(), JoinStatus::Connected { route: Route::Direct, .. })
+    })
+    .await;
+    round_trip(addr, b"directly").await;
+
+    // A fresh key and a fresh code every time, unless the host keeps an identity.
+    let another = host.host(target, HostOptions::default());
+    assert_ne!(online(&another).await, code);
+
+    // The guest leaves; then the host.
+    drop(joining);
+    until("the guest to be gone", || hosting.peers().is_empty()).await;
+    let (joining, _) = joined(&guest, code).await;
+    let start = Instant::now();
+    drop(hosting);
+    assert!(start.elapsed() < Duration::from_millis(50), "dropping does not block");
+    let end = timeout(Duration::from_secs(5), joining.ended()).await.expect("told at once");
+    assert_eq!(end, Error::HostGone);
+    host.shut_down(Duration::from_secs(4));
+    assert_eq!(refused(&guest, code).await, Error::CodeNotFound);
+}
+
+/// The table must know a guest by the time `accept` returns, every time, and also after a quick goodbye.
+#[tokio::test(flavor = "multi_thread")]
+async fn guests_are_never_mistaken_for_locals() {
+    let server = serve(|_| {}).await;
+    let lily = game(&server, "a", "1");
+    let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+    let hosting = lily.host(listener.local_addr().unwrap(), HostOptions::default());
+    let code = online(&hosting).await;
+    let peers = lily.peers();
+    let check = tokio::spawn(async move {
+        for n in 0..40 {
+            let (_, from) = listener.accept().await.unwrap();
+            assert!(peers.get(from).is_some(), "connection {n}");
+        }
+    });
+    let (_joining, addr) = joined(&lily, code).await;
+    for _ in 0..40 {
+        drop(TcpStream::connect(addr).await.unwrap());
+    }
+    timeout(Duration::from_secs(20), check).await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_everything() {
+    let server = serve(|_| {}).await;
+    let (target, _) = echo().await;
+    let lily = game(&server, "a", "1");
+    let hosting = lily.host(target, HostOptions { max_guests: 1, ..Default::default() });
+    let code = online(&hosting).await;
+    assert_eq!(refused(&game(&server, "b", "1"), code).await, Error::WrongGame);
+    assert_eq!(refused(&game(&server, "a", "2"), code).await, Error::VersionMismatch { host: "1".into() });
+    assert_eq!(refused(&lily, "0000-0000").await, Error::CodeNotFound);
+    assert_eq!(lily.join("nonsense!", JoinOptions::default()).err(), Some(Error::BadCode));
+    let _first = joined(&lily, code).await;
+    assert_eq!(refused(&lily, code).await, Error::HostFull);
+
+    // Another server on the same address, and none.
+    let mut other = server.address("127.0.0.1");
+    other.pin = Some([1; 32]);
+    let lily = |server| Lilypad::new(Config { server, game: "a".into(), version: "1".into() }).unwrap();
+    assert_eq!(refused(&lily(other.clone()), code).await, Error::ServerNotTrusted);
+    let hosting = lily(other.clone()).host(target, HostOptions::default());
+    assert_eq!(hosting.online().await, Err(Error::ServerNotTrusted));
+    other.pin = None;
+    assert_eq!(refused(&lily(other.clone()), code).await, Error::ServerNotTrusted, "no known authority");
+    other.port = TcpListener::bind((LOCAL, 0)).await.unwrap().local_addr().unwrap().port();
+    assert_eq!(refused(&lily(other.clone()), code).await, Error::ServerUnreachable);
+    let nowhere = lily(other);
+    let hosting = nowhere.host(target, HostOptions::default());
+    until("a reason", || hosting.status() == HostStatus::Retrying(Error::ServerUnreachable)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dedicated_server_keeps_its_code() {
+    let server = serve(|_| {}).await;
+    let (target, _) = echo().await;
+    let lily = game(&server, "a", "1");
+    let dir = std::env::temp_dir().join(format!("lilypad-test-{}", std::process::id()));
+    let options = HostOptions { identity: Some(dir.join("deep/id")), ..Default::default() };
+    let hosting = lily.host(target, options.clone());
+    let code = online(&hosting).await;
+    let (joining, _) = joined(&lily, code).await;
+    drop(hosting);
+    assert_eq!(joining.ended().await, Error::HostGone);
+    let hosting = lily.host(target, options);
+    assert_eq!(online(&hosting).await, code);
+    round_trip(joined(&lily, code).await.1, b"again").await;
+    std::fs::write(dir.join("bad"), "not a key").unwrap();
+    let hosting = lily.host(target, HostOptions { identity: Some(dir.join("bad")), ..Default::default() });
+    assert!(matches!(hosting.online().await, Err(Error::Local(_))));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Direct sessions do not notice that the server is gone, and codes are the same when it is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_restarts() {
+    let server = serve(|_| {}).await;
+    let port = server.local_addr().port();
+    let (target, _) = echo().await;
+    let (host, guest) = (game(&server, "a", "1"), game(&server, "a", "1"));
+    let hosting = host.host(target, HostOptions::default());
+    let code = online(&hosting).await;
+    let (joining, addr) = joined(&guest, code).await;
+    until("a direct route", || {
+        matches!(joining.status(), JoinStatus::Connected { route: Route::Direct, .. })
+    })
+    .await;
+    let mut open = TcpStream::connect(addr).await.unwrap();
+
+    server.shut_down().await;
+    until("the host to notice", || matches!(hosting.status(), HostStatus::Retrying(_))).await;
+    assert_eq!(hosting.code(), Some(code));
+    for n in 0..20u8 {
+        open.write_all(&[n]).await.unwrap();
+        assert_eq!(timeout(Duration::from_secs(2), open.read_u8()).await.unwrap().unwrap(), n);
+        sleep(Duration::from_millis(50)).await;
+    }
+    round_trip(addr, b"a new connection").await;
+
+    let server = Server::start(config(port)).await.unwrap();
+    until("the host to be back", || hosting.status() == HostStatus::Online).await;
+    assert_eq!(hosting.code(), Some(code));
+    let (_second, addr) = joined(&game(&server, "a", "1"), code).await;
+    round_trip(addr, b"new guest").await;
+    open.write_all(b"x").await.unwrap();
+    assert_eq!(open.read_u8().await.unwrap(), b'x');
+}
+
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed | 1;
+    let step = |_| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x as u8
+    };
+    (0..len).map(step).collect()
+}
+
+/// Sends, says it is done, and still gets everything back, and the goodbye.
+async fn bulk(addr: SocketAddr, seed: u64, len: usize) {
+    let data = noise(seed, len);
+    let (mut r, mut w) = TcpStream::connect(addr).await.unwrap().into_split();
+    let copy = data.clone();
+    tokio::spawn(async move {
+        w.write_all(&copy).await.unwrap();
+        w.shutdown().await.unwrap();
+        w // Kept open: only the direction is closed.
+    });
+    let mut back = Vec::new();
+    timeout(Duration::from_secs(60), r.read_to_end(&mut back)).await.expect("in time").unwrap();
+    assert!(back.strip_suffix(b"bye") == Some(&data[..]), "{} bytes of {}", back.len(), len + 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streams_and_bulk_direct_and_relayed() {
+    let server = serve(|_| {}).await;
+    let (target, _) = echo().await;
+    let lily = game(&server, "a", "1");
+    let hosting = lily.host(target, HostOptions::default());
+    let code = online(&hosting).await;
+    for relay_only in [false, true] {
+        let joining = lily.join(&code.to_string(), JoinOptions { relay_only }).unwrap();
+        let addr = joining.connected().await.unwrap();
+        // More at once than a guest may have open: the rest waits.
+        let many: Vec<_> = (0..30).map(|n| tokio::spawn(bulk(addr, n, 20_000))).collect();
+        for task in many {
+            task.await.unwrap();
+        }
+        bulk(addr, 77, if relay_only { 1 << 20 } else { 16 << 20 }).await;
+        if relay_only {
+            assert!(matches!(joining.status(), JoinStatus::Connected { route: Route::Relayed, .. }));
+        }
+    }
+}
+
+/// Guests of a server on another address of this computer are known as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn guests_are_known_on_other_addresses() {
+    // The address of the way out, if this computer has one.
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    if probe.connect("192.0.2.1:9").is_err() {
+        return;
+    }
+    let server = serve(|_| {}).await;
+    let listener = TcpListener::bind((probe.local_addr().unwrap().ip(), 0)).await.unwrap();
+    let lily = game(&server, "a", "1");
+    let hosting = lily.host(listener.local_addr().unwrap(), HostOptions::default());
+    let (_joining, addr) = joined(&lily, online(&hosting).await).await;
+    let _guest = TcpStream::connect(addr).await.unwrap();
+    let (_, from) = listener.accept().await.unwrap();
+    assert_eq!(lily.peers().ip(from), hosting.peers()[0].stand_in_ip());
+}
+
+/// A slow reader slows down the writer instead of filling memory.
+#[tokio::test(flavor = "multi_thread")]
+async fn backpressure() {
+    let server = serve(|_| {}).await;
+    let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+    let lily = game(&server, "a", "1");
+    let hosting = lily.host(listener.local_addr().unwrap(), HostOptions::default());
+    let (_joining, addr) = joined(&lily, online(&hosting).await).await;
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    let (_lazy, _) = listener.accept().await.unwrap();
+    let mut sent = 0;
+    while let Ok(n) = timeout(Duration::from_secs(1), tcp.write(&[0; 65536])).await {
+        sent += n.unwrap();
+        assert!(sent < 64 << 20, "it never stops");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn broken_connections_break_on_the_other_side() {
+    let server = serve(|_| {}).await;
+    let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+    let lily = game(&server, "a", "1");
+    let hosting = lily.host(listener.local_addr().unwrap(), HostOptions::default());
+    let (_joining, addr) = joined(&lily, online(&hosting).await).await;
+    let reset = |r: std::io::Result<u8>| r.unwrap_err().kind() == std::io::ErrorKind::ConnectionReset;
+
+    let mut guest = TcpStream::connect(addr).await.unwrap();
+    let (host, _) = listener.accept().await.unwrap();
+    host.set_zero_linger().unwrap();
+    drop(host);
+    assert!(reset(timeout(Duration::from_secs(5), guest.read_u8()).await.unwrap()));
+
+    let guest = TcpStream::connect(addr).await.unwrap();
+    let (mut host, _) = listener.accept().await.unwrap();
+    guest.set_zero_linger().unwrap();
+    drop(guest);
+    assert!(reset(timeout(Duration::from_secs(5), host.read_u8()).await.unwrap()));
+
+    // No game server at all.
+    drop(listener);
+    let mut guest = TcpStream::connect(addr).await.unwrap();
+    assert!(timeout(Duration::from_secs(5), guest.read_u8()).await.unwrap().is_err());
+}
+
+/// What the game server says while closing still arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn last_words() {
+    let server = serve(|_| {}).await;
+    let lily = game(&server, "a", "1");
+    for _ in 0..5 {
+        let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let hosting = lily.host(listener.local_addr().unwrap(), HostOptions::default());
+        let (_joining, addr) = joined(&lily, online(&hosting).await).await;
+        let mut guest = TcpStream::connect(addr).await.unwrap();
+        let (mut host, _) = listener.accept().await.unwrap();
+        host.write_all(b"The host has gone home.").await.unwrap();
+        drop((host, listener));
+        drop(hosting);
+        let mut text = String::new();
+        timeout(Duration::from_secs(5), guest.read_to_string(&mut text)).await.unwrap().unwrap();
+        assert_eq!(text, "The host has gone home.");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guesses_are_limited() {
+    let misses = Rate { burst: 3, every: Duration::from_secs(60) };
+    let server = serve(|c| c.limits = Limits { misses, ..Default::default() }).await;
+    let (target, _) = echo().await;
+    let lily = game(&server, "a", "1");
+    let hosting = lily.host(target, HostOptions::default());
+    let code = online(&hosting).await;
+    for n in 0..3 {
+        assert_eq!(refused(&lily, format!("0000-000{n}")).await, Error::CodeNotFound);
+    }
+    assert_eq!(refused(&lily, "0000-0009").await, Error::TooManyAttempts);
+    assert_eq!(refused(&lily, code).await, Error::TooManyAttempts, "also when it is right");
+}
+
+/// Iroh endpoints that did not go through the directory get nothing from the relay.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_relay_is_not_open() {
+    let server = serve(|_| {}).await;
+    let addr = server.local_addr();
+    let url: RelayUrl = format!("https://{addr}").parse().unwrap();
+    let stranger = |token: Option<&str>| {
+        let mut relay = RelayConfig::new(url.clone(), Some(RelayQuicConfig::new(addr.port())));
+        if let Some(t) = token {
+            relay = relay.with_auth_token(t);
+        }
+        let skip = CaTlsConfig::custom_server_cert_verifier(Arc::new(|_| Ok(Arc::new(Anyone))));
+        Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(RelayMap::from_iter([relay])))
+            .ca_tls_config(skip)
+            .bind()
+    };
+    for token in [None, Some("9999999999.00")] {
+        let endpoint = stranger(token).await.unwrap();
+        let mut relay = endpoint.home_relay_status();
+        until("a refusal", || {
+            let relay = iroh::Watcher::get(&mut relay);
+            assert!(!relay.iter().any(|r| r.is_connected()));
+            relay.iter().any(|r| r.auth_denied_reason() == Some("not admitted"))
+        })
+        .await;
+        endpoint.close().await;
+    }
+}
+
+#[derive(Debug)]
+struct Anyone;
+
+impl rustls::client::danger::ServerCertVerifier for Anyone {
+    fn verify_server_cert(
+        &self,
+        _: &rustls::pki_types::CertificateDer,
+        _: &[rustls::pki_types::CertificateDer],
+        _: &rustls::pki_types::ServerName,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        iroh_relay::tls::default_provider().signature_verification_algorithms.supported_schemes()
+    }
+}
+
+async fn http(addr: SocketAddr, request: String) -> String {
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    tcp.write_all(request.as_bytes()).await.unwrap();
+    let mut text = String::new();
+    let _ = timeout(Duration::from_secs(5), tcp.read_to_string(&mut text)).await.unwrap();
+    text
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_without_tls() {
+    let requests = Rate { burst: 5, every: Duration::from_secs(60) };
+    let server = serve(|c| c.limits.requests = requests).await;
+    let get = |path: &str| http(server.local_addr(), format!("GET {path} HTTP/1.0\r\n\r\n"));
+    let text = get("/status").await;
+    assert!(text.starts_with("HTTP/1.0 200"), "{text}");
+    assert!(text.contains("cache-control: no-store"));
+    let version = env!("CARGO_PKG_VERSION");
+    let body = text.split_once("\r\n\r\n").unwrap().1;
+    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body, serde_json::json!({"service": "lilypad", "status": "ok", "version": version}));
+    assert!(get("/healthz").await.starts_with("HTTP/1.0 200"));
+    // Nothing else without TLS.
+    assert!(get("/relay").await.starts_with("HTTP/1.0 400"));
+    assert!(get("/ping").await.starts_with("HTTP/1.0 400"));
+    assert!(get("/").await.starts_with("HTTP/1.0 400"));
+    assert!(get("/status").await.starts_with("HTTP/1.0 429"));
+}
+
+/// Behind a proxy the address in the last place of the header counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn behind_a_proxy() {
+    let requests = Rate { burst: 2, every: Duration::from_secs(60) };
+    let server = serve(|c| {
+        c.tls = lilypad_server::Tls::BehindProxy;
+        c.limits.requests = requests;
+    })
+    .await;
+    assert_eq!(server.address("lily.example.net").pin, None);
+    let ask = |via: &str| {
+        http(server.local_addr(), format!("GET /status HTTP/1.0\r\nX-Forwarded-For: {via}\r\n\r\n"))
+    };
+    assert!(ask("192.0.2.1").await.starts_with("HTTP/1.0 200"));
+    assert!(ask("198.51.100.1, 192.0.2.1").await.starts_with("HTTP/1.0 200"));
+    assert!(ask("198.51.100.2, 192.0.2.1").await.starts_with("HTTP/1.0 429"));
+    assert!(ask("192.0.2.2").await.starts_with("HTTP/1.0 200"));
+    assert!(http(server.local_addr(), "GET /ping HTTP/1.0\r\n\r\n".into()).await.starts_with("HTTP/1.0 200"));
+}
+
+/// Works beside a game that uses rustls its own way, and leaves the process default alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn leaves_the_crypto_provider_alone() {
+    let server = serve(|_| {}).await;
+    let (target, _) = echo().await;
+    let lily = game(&server, "a", "1");
+    let hosting = lily.host(target, HostOptions::default());
+    let (_joining, addr) = joined(&lily, online(&hosting).await).await;
+    round_trip(addr, b"hello").await;
+    assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+}
