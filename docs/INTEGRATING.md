@@ -29,7 +29,8 @@ lilypad = { git = "https://github.com/PNRxA/lilypad", tag = "v0.1.1" }
 ## 2. The server address
 
 One text such as `lily.example.net:5459/bu3auhhf…`, from the owner of the server. Never put a real one into the
-source. In this order:
+source, but it is no secret and may be logged and shown (`Debug` and `Display` print all of it): who has it can use the
+server for games of their own, within its limits, and nothing else. In this order:
 
 1. `LILYPAD_SERVER` in the environment at run time,
 2. the player's settings, if you offer that,
@@ -184,7 +185,8 @@ match lily.join(&typed, JoinOptions::default()) {
   If it is `Ended`, reconnecting is pointless: show that error, not "can't reach 127.0.0.1". To try again, join anew
   with the same code.
 * A move from relayed to direct happens inside; the game does not notice.
-* Never show, save or suggest the `127.0.0.1` address: it is different every time. Save the code if you save anything.
+* Never show, save or suggest the `127.0.0.1` address: it is different every time. Codes are worth saving for
+  dedicated servers only; others are gone after the session.
 * In a field that takes addresses too, a text is a code if `text.parse::<lilypad::Code>().is_ok()`. Check for `.` and `:`
   first: `play.me` is no code, but the word `password` would be one.
 
@@ -207,8 +209,38 @@ somebody else.** Look for every place in the client that treats a loopback or pr
 "my own server", such as skipping a check of the server's identity, sending an older secret, or offering debug
 commands. Pass along how the connection was made (own, address, code) and decide by that, not by the address.
 
-If you remember servers, for example their key or a reconnect token, file them under the code or under what the server
-says about itself, not under `127.0.0.1:port`: the next stranger may get the same port.
+Never file anything about a server, such as a reconnect token, under `127.0.0.1:port`: the next stranger may get the same
+port.
+
+### Coming back to a saved game
+
+**The code is good for reconnecting within one session only.** A game hosted from the client has another code every time,
+and after `new_code()`. Whatever is filed under the code is not found when friends go on with a saved game another day,
+and to the host's server they are strangers. So:
+
+* Give each saved game a random id of its own (16 bytes), stored in the save. The server tells it to its guests.
+* Clients file what proves that a seat is theirs under that id.
+
+**But any host can claim any id**, and everybody who has been in the game knows it. What a client sends to a server that
+claims the id must be of no use to anybody but the real one. A signature does that, if it covers the code:
+
+1. For each saved game the client makes a key pair of its own (Ed25519), and files it under the id. When it gets its seat
+   the server stores the public key with it.
+2. For every connection the server sends the id and 32 new random bytes.
+3. The client signs a fixed text that names the game and this purpose, the protocol version, the random bytes, the id,
+   **and the Lilypad code the player typed** (`Code::to_string()`, so that it is always written the same way).
+4. The server checks it with the key of the seat, the random bytes of this connection and **its own**
+   `hosting.code()`, never a code that the client sends along. No code at the moment: refuse, the client tries again.
+
+The code is what stops a dishonest host from joining the real game at the same time and passing its random bytes on to
+your player: that player typed the dishonest host's code, so the signature does not fit the real one. Without the code in
+it, signing does not help against this. For connections without Lilypad put a fixed word such as `direct` in its place,
+and accept that on the normal listener only, never on the guests'.
+
+A plain token is simpler, and enough within a session, filed under the code. Filed under the id of a saved game, **a
+dishonest host who knows the id gets the token, and can take that player's seat in the real game**, with all that belongs
+to it. If you do it all the same: one token per saved game, never one for all; a new one each time it is used; and ask
+the player before sending it to a code it has not been used with ("Is this the code your friend gave you?").
 
 ## 7. Dedicated servers
 
@@ -306,10 +338,13 @@ and the speed of a world they are alone in; whatever the host may do in future, 
 * **Client, `crates/client/src/net.rs`, `at_home()`**: true for any loopback address. It then sends `old_token`, with
   which somebody else could open the player's old save, **and skips the check whether this is the bay it knows**
   (`known.doubt`). For a game joined by code it must be false.
+* Bays have an id and players sign in with a key, so [coming back](#coming-back-to-a-saved-game) works already. What is
+  missing is the code: `signed_words` in `handshake.rs` covers the version, the challenge and the bay's id only.
 * `known` files bays by URL. Use `lilypad:CODE` there, not `127.0.0.1:port`. A friend's bay then has a new address every
-  session, so `doubt` answers `Moved`. That is not a false alarm to switch off: it is what stops a stranger from passing on
-  the greeting of your friend's bay and signing in there as you. Keep the question, in words that fit ("You know this bay.
-  Is this the code your friend gave you?").
+  session, so `doubt` answers `Moved`. That is not a false alarm to switch off: as long as the code is not signed, it is
+  what stops a stranger from passing on the greeting of your friend's bay and signing in there as you. Keep the question,
+  in words that fit ("You know this bay. Is this the code your friend gave you?"). Once the code is signed, `Moved` need not
+  ask any more for games joined by code.
 * Version: `PROTOCOL_VERSION`; the hash of the content stays in the greeting. The `password` works as before, and is not
   needed with a code.
 
@@ -321,8 +356,8 @@ and the speed of a world they are alone in; whatever the host may do in future, 
 * `Embedded::start(bind, data_dir)` listens once. Let it take a second listener with its `Who`, served by the same hub, or
   replace the address in `Server::run` before `conn::handle`. In the client (`client.rs`) do not set `lan`: loopback is enough.
 * `Config::embedded` allows 32 connections and closes the room when the local player has left; both are fine.
-* Tokens for coming back are filed by server (`LOCAL` for the own one). File joined games under their code, never under
-  `LOCAL` or the URL.
+* Tokens for coming back are filed by server (`LOCAL` for the own one). File those of joined games under the code, never
+  under `LOCAL` or the URL. That is for one session: for saved games see [coming back](#coming-back-to-a-saved-game).
 * A guest needs the room code as well as the Lilypad code. Better: the host's room is created first, and guests are shown
   the rooms or put into the only one.
 * Version: `PROTOCOL_VERSION`.

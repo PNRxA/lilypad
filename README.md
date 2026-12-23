@@ -28,8 +28,8 @@ docker compose exec lilypad /lilypad-server address
 ```
 
 The last command prints the address to configure games with, such as
-`lily.example.net:5459/bu3auhhf…`. The long part is the server's public key. It is not a secret; it is how games
-know that they talk to your server.
+`lily.example.net:5459/bu3auhhf…`. The long part is the server's public key. It is how games know that
+they talk to your server. The address is not a secret: who has it can use the server within its limits, nothing else.
 
 > [!IMPORTANT]
 > **Back up the data volume** (`/data`, two small files). If it is lost, the server gets a new key, and with it a
