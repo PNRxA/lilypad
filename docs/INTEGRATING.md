@@ -28,13 +28,15 @@ lilypad = { git = "https://github.com/PNRxA/lilypad", tag = "v0.1.1" }
 
 ## 2. The server address
 
-One text such as `lily.example.net:5459/bu3auhhf…`, from the owner of the server. Never put a real one into the
-source, but it is no secret and may be logged and shown (`Debug` and `Display` print all of it): who has it can use the
-server for games of their own, within its limits, and nothing else. In this order:
+One text such as `lily.example.net:5459/bu3auhhf…`, from the owner of the server. It is no secret
+and may be logged and shown (`Debug` and `Display` print all of it): who has it can use the server for games of their
+own, within its limits, and nothing else. Set it in the release workflow, not in the source, so that local builds and
+tests never use the real server. In this order:
 
 1. `LILYPAD_SERVER` in the environment at run time,
 2. the player's settings, if you offer that,
-3. `option_env!("LILYPAD_SERVER")`, set as a repository variable in the release workflow.
+3. `option_env!("LILYPAD_SERVER")`, set in the release workflow where the client is compiled:
+   `LILYPAD_SERVER: ${{ vars.LILYPAD_SERVER || 'the address' }}`.
 
 ```rust
 fn server_address() -> Option<String> {
