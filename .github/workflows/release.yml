@@ -77,8 +77,6 @@ jobs:
   test:
     needs: plan
     uses: ./.github/workflows/ci.yml
-    with:
-      skip-mac: true
 
   build:
     needs: plan
