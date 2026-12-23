@@ -111,8 +111,10 @@ async fn host_and_join() {
     let mapped = SocketAddr::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), from.port());
     assert_eq!(host.peers().ip(mapped), peer.stand_in_ip());
     assert!(!peer.stand_in_ip().is_loopback());
+    assert_eq!(host.peers().guest_ip(from), peer.stand_in_ip());
     let myself = TcpStream::connect(target).await.unwrap().local_addr().unwrap();
     assert_eq!((host.peers().get(myself), host.peers().ip(myself)), (None, myself.ip()));
+    assert!(!host.peers().guest_ip(myself).is_loopback());
 
     until("a direct route", || {
         matches!(joining.status(), JoinStatus::Connected { route: Route::Direct, .. })

@@ -116,7 +116,15 @@ impl PeerTable {
         })
     }
 
-    /// The address to use for limits and trust: `from` itself, or [`Peer::stand_in_ip`] for guests.
+    /// For a listener that only Lilypad connects to: [`Peer::stand_in_ip`], and for connections nobody knows the
+    /// same kind of address, shared by all of them. Never loopback, whatever goes wrong. Prefer this.
+    pub fn guest_ip(&self, from: SocketAddr) -> IpAddr {
+        const NOBODY: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2));
+        self.get(from).map_or(NOBODY, |p| p.stand_in_ip())
+    }
+
+    /// For a listener that players at this computer use as well: `from` itself, or [`Peer::stand_in_ip`] for
+    /// guests. Whoever is not known counts as local here, so it has to be the table of the right [`crate::Lilypad`].
     pub fn ip(&self, from: SocketAddr) -> IpAddr {
         self.get(from).map_or(from.ip(), |p| p.stand_in_ip())
     }
@@ -169,5 +177,7 @@ mod tests {
             networks.insert(v6.segments()[..4].to_vec());
         }
         assert_eq!(networks.len(), ids.len());
+        let unknown = table.guest_ip("127.0.0.1:5000".parse().unwrap());
+        assert!(!unknown.is_loopback() && unknown.to_canonical().is_ipv6());
     }
 }

@@ -294,7 +294,9 @@ impl Shared {
                 Ok(()) => 0,
             };
             // Unless it says that we are closing.
-            let _ = self.state.fetch_update(Relaxed, Relaxed, |s| (s != DRAINING).then_some(state));
+            for old in [0, DEGRADED] {
+                let _ = self.state.compare_exchange(old, state, Relaxed, Relaxed);
+            }
             tracing::debug!(hosts = self.directory.count(), relayed = self.relay.doorman.count(), "alive");
             tokio::time::sleep(CHECK).await;
         }

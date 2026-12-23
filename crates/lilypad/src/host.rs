@@ -62,8 +62,9 @@ pub struct HostOptions {
     pub max_guests: usize,
     /// Never connect directly, so guests do not see this computer's address. Slower.
     pub relay_only: bool,
-    /// Keeps the host's key in this file (created if missing), and with it the code. For dedicated servers;
-    /// without it every session has a new key and a new code, so old codes let nobody in. One file per running server. Whoever has the file can pose as the server.
+    /// Keeps the host's key in this file (created if missing), and with it the code. For dedicated servers.
+    /// One file per running server; whoever has the file can pose as the server. Without it every session has
+    /// a new key and a new code, so old codes let nobody in.
     pub identity: Option<PathBuf>,
 }
 
