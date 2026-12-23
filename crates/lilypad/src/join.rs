@@ -108,6 +108,21 @@ impl Drop for Joining {
     }
 }
 
+/// Says that it is over even if the task panics.
+struct Tell(watch::Sender<State>);
+
+impl Drop for Tell {
+    fn drop(&mut self) {
+        self.0.send_if_modified(|s| {
+            let sudden = !matches!(s, State::Ended(_));
+            if sudden {
+                *s = State::Ended(Error::Local("the connection has stopped".into()));
+            }
+            sudden
+        });
+    }
+}
+
 pub(crate) struct Guest {
     pub directory: Arc<Directory>,
     pub game: String,
@@ -122,8 +137,9 @@ impl Guest {
         let stop = running.stop.child_token();
         let token = stop.clone();
         running.spawn(async move {
-            let end = self.run(&tell, token).await;
-            tell.send_replace(State::Ended(end));
+            let tell = Tell(tell);
+            let end = self.run(&tell.0, token).await;
+            tell.0.send_replace(State::Ended(end));
         });
         Joining { state, stop, _running: running }
     }
@@ -222,10 +238,30 @@ fn farewell(end: ConnectionError) -> Error {
     } else if is(bye::GAME) {
         Error::WrongGame
     } else if is(bye::VERSION) {
-        Error::VersionMismatch { host: String::from_utf8_lossy(&end.reason).chars().take(48).collect() }
+        Error::VersionMismatch { host: crate::wire::shorten(&String::from_utf8_lossy(&end.reason)) }
     } else if is(bye::CODE) {
         Error::CodeNotFound
+    } else if is(bye::KICKED) {
+        Error::Kicked
+    } else if is(bye::NOT_NOW) {
+        Error::HostNotOpen
     } else {
         Error::HostGone
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panic_is_not_kept_quiet() {
+        let (tell, state) = watch::channel(State::Connecting);
+        let task = tokio::spawn(async move {
+            let _tell = Tell(tell);
+            panic!("on purpose");
+        });
+        assert!(task.await.is_err());
+        assert!(matches!(&*state.borrow(), State::Ended(Error::Local(_))));
     }
 }

@@ -4,11 +4,11 @@
 //! code of a key without asking, and asking is limited. After a restart hosts report back and get the same
 //! codes. Those of permanent hosts are written down, so that they stay theirs while they are offline.
 
-use crate::limits::{Meter, Rate, customer, lock};
+use crate::limits::{Meter, Rate, customer, lock, network};
 use iroh::{EndpointId, SecretKey};
 use lilypad::{Code, wire::*};
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::HashMap,
     fs, io,
     net::IpAddr,
     path::{Path, PathBuf},
@@ -33,6 +33,8 @@ pub struct Limits {
     /// Codes that lead nowhere, per address and for everyone together.
     pub misses: Rate,
     pub all_misses: Rate,
+    /// Networks that have missed this recently have to wait while `all_misses` is used up.
+    pub calm: Duration,
 }
 
 impl Default for Limits {
@@ -45,6 +47,7 @@ impl Default for Limits {
             requests: rate(120, 250),
             misses: rate(10, 6_000),
             all_misses: rate(2000, 10),
+            calm: Duration::from_secs(60),
         }
     }
 }
@@ -69,6 +72,7 @@ struct Host {
     id: EndpointId,
     game: String,
     version: String,
+    round: u64,
     ip: IpAddr,
     seen: Instant,
 }
@@ -84,6 +88,7 @@ pub struct Directory {
     new_hosts: Meter,
     misses: Meter,
     all_misses: Meter,
+    network_misses: Meter,
     udp: (u16, EndpointId),
 }
 
@@ -106,6 +111,7 @@ impl Directory {
             new_hosts: Meter::new(limits.new_hosts),
             misses: Meter::new(limits.misses),
             all_misses: Meter::new(limits.all_misses),
+            network_misses: Meter::new(Rate { burst: 1, every: limits.calm }),
             udp: (udp_port, key.public()),
             limits,
             kept: Mutex::new(Kept { codes, changed: false }),
@@ -168,50 +174,64 @@ impl Directory {
     }
 
     /// The nth choice of code for this host. Beyond the first only if two hosts happen to share it.
-    fn code(&self, id: &EndpointId, game: &str, nth: u8) -> Code {
+    /// `round` is for hosts that asked for another one.
+    fn code(&self, id: &EndpointId, game: &str, round: u64, nth: u8) -> Code {
         let mut hash = blake3::Hasher::new_keyed(&self.codes);
         hash.update(id.as_bytes()).update(&[nth]).update(game.as_bytes());
+        if round > 0 {
+            // No game has this in its name.
+            hash.update(b"\n").update(&round.to_be_bytes());
+        }
         Code::from_hash(hash.finalize().as_bytes())
     }
 
     pub fn register(&self, r: Register, ip: IpAddr) -> Result<Registered, Refusal> {
-        if !valid_game(&r.game) || !valid_version(&r.version) || !r.is_genuine() {
+        let odd = !valid_game(&r.game) || !valid_version(&r.version) || (r.keep && r.round > 0);
+        if odd || !r.is_genuine() {
             return Err(Refusal::Invalid);
         }
         Self::timely(r.time)?;
         let ip = customer(ip);
+        let answer = |code| Ok(Registered { code, relay: self.admit(r.host), renews: true });
         let mut hosts = lock(&self.hosts);
+        let known = hosts.iter_mut().find(|(_, h)| h.id == r.host && h.game == r.game);
+        if let Some((&code, h)) = known {
+            if h.round == r.round {
+                (h.version, h.ip, h.seen) = (r.version, ip, Instant::now());
+                if r.keep {
+                    self.keep(code, r.host);
+                }
+                return answer(code);
+            }
+            if h.round > r.round {
+                // Has been on its way for a while.
+                return Err(Refusal::Invalid);
+            }
+            // The old code is void, whatever becomes of the new one.
+            hosts.remove(&code);
+        }
+        if hosts.values().filter(|h| h.ip == ip).count() >= self.limits.hosts_per_ip
+            || !self.new_hosts.take(ip)
+        {
+            return Err(Refusal::TooMany);
+        }
+        if hosts.len() >= self.limits.hosts {
+            return Err(Refusal::Full);
+        }
         for nth in 0..4 {
-            let code = self.code(&r.host, &r.game, nth);
+            let code = self.code(&r.host, &r.game, r.round, nth);
             // Whoever has a code keeps it, online or not. The newcomer gets another one.
-            if lock(&self.kept).codes.get(&code).is_some_and(|(id, _)| *id != r.host) {
+            let reserved = lock(&self.kept).codes.get(&code).is_some_and(|(id, _)| *id != r.host);
+            if reserved || hosts.contains_key(&code) {
                 continue;
             }
-            let total = hosts.len();
-            let neighbours =
-                if hosts.contains_key(&code) { 0 } else { hosts.values().filter(|h| h.ip == ip).count() };
-            match hosts.entry(code) {
-                Entry::Occupied(mut e) if e.get().id == r.host => {
-                    let h = e.get_mut();
-                    (h.version, h.ip, h.seen) = (r.version, ip, Instant::now());
-                }
-                Entry::Occupied(_) => continue,
-                Entry::Vacant(e) => {
-                    if neighbours >= self.limits.hosts_per_ip || !self.new_hosts.take(ip) {
-                        return Err(Refusal::TooMany);
-                    }
-                    if total >= self.limits.hosts {
-                        return Err(Refusal::Full);
-                    }
-                    tracing::info!(game = r.game, hosts = total + 1, "host {} is online", r.host.fmt_short());
-                    let (id, game, version) = (r.host, r.game, r.version);
-                    e.insert(Host { id, game, version, ip, seen: Instant::now() });
-                }
-            }
+            tracing::info!(game = r.game, hosts = hosts.len() + 1, "host {} is online", r.host.fmt_short());
+            let (id, game, version, round) = (r.host, r.game, r.version, r.round);
+            hosts.insert(code, Host { id, game, version, round, ip, seen: Instant::now() });
             if r.keep {
                 self.keep(code, r.host);
             }
-            return Ok(Registered { code, relay: self.admit(r.host) });
+            return answer(code);
         }
         Err(Refusal::Full)
     }
@@ -227,9 +247,11 @@ impl Directory {
         Ok(())
     }
 
-    /// Guesses are what is limited here, so a miss of any kind costs.
+    /// Guesses are what is limited here, so a miss of any kind costs. While many addresses guess, only those
+    /// whose network has not are heard: right codes keep working for people who have nothing to do with it.
     pub fn join(&self, j: Join, ip: IpAddr) -> Result<Found, Refusal> {
-        if !self.misses.allows(ip) || !self.all_misses.allows(EVERYONE) {
+        let calm = || self.all_misses.allows(EVERYONE) || self.network_misses.is_untouched(network(ip));
+        if !self.misses.allows(ip) || !calm() {
             return Err(Refusal::TooMany);
         }
         let found = match lock(&self.hosts).get(&j.code) {
@@ -242,6 +264,7 @@ impl Directory {
         if found.is_err() {
             self.misses.take(ip);
             self.all_misses.take(EVERYONE);
+            self.network_misses.take(network(ip));
         }
         found.map(|host| Found { host, relay: self.admit(j.guest) })
     }
@@ -303,7 +326,7 @@ mod tests {
     fn codes_survive_a_restart() {
         let host = SecretKey::generate();
         let register = |d: &Directory, game: &str| {
-            d.register(Register::new(&host, game, "1", false, unix_time()), ip(1)).ok().unwrap().code
+            d.register(Register::new(&host, game, "1", false, 0, unix_time()), ip(1)).ok().unwrap().code
         };
         let first = directory(Limits::default());
         let code = register(&first, "a");
@@ -330,14 +353,17 @@ mod tests {
         };
         let (first, second) = (SecretKey::generate(), SecretKey::generate());
         let register = |d: &Directory, key, keep| {
-            d.register(Register::new(key, "a", "1", keep, unix_time()), ip(1)).ok().unwrap().code
+            d.register(Register::new(key, "a", "1", keep, 0, unix_time()), ip(1)).ok().unwrap().code
         };
         let find = |d: &Directory, code| d.join(join(code, "a", "1"), ip(2)).ok().map(|f| f.host);
 
         let d = open();
-        let contested = d.code(&second.public(), "a", 0);
+        let contested = d.code(&second.public(), "a", 0, 0);
         // Live: the holder stays, even if its code is not held for later.
-        let host = |id| Host { id, game: "a".into(), version: "1".into(), ip: ip(1), seen: Instant::now() };
+        let host = |id| {
+            let seen = Instant::now();
+            Host { id, game: "a".into(), version: "1".into(), round: 0, ip: ip(1), seen }
+        };
         lock(&d.hosts).insert(contested, host(first.public()));
         let other = register(&d, &second, true);
         assert_ne!(other, contested);
@@ -361,15 +387,41 @@ mod tests {
     }
 
     #[test]
+    fn a_new_code_voids_the_old_one() {
+        let new_hosts = Rate { burst: 3, every: Duration::from_secs(3600) };
+        let d = directory(Limits { new_hosts, hosts_per_ip: 1, ..Default::default() });
+        let host = SecretKey::generate();
+        let ask = |d: &Directory, round| {
+            d.register(Register::new(&host, "a", "1", false, round, unix_time()), ip(1)).map(|r| r.code)
+        };
+        let leads = |code| d.join(join(code, "a", "1"), ip(2)).is_ok();
+        let codes = [0, 1, 2].map(|round| ask(&d, round).ok().unwrap());
+        assert!(!leads(codes[0]) && !leads(codes[1]) && leads(codes[2]));
+        assert_eq!(d.count(), 1);
+        assert_eq!(ask(&d, 2).ok().unwrap(), codes[2], "still there");
+        assert!(matches!(ask(&d, 1), Err(Refusal::Invalid)), "a late request does not bring it back");
+        assert!(leads(codes[2]));
+        let again = directory(Limits::default());
+        assert_eq!(ask(&again, 2).ok().unwrap(), codes[2], "after a restart");
+
+        // They cost as much as new hosts, or one key could try for the codes of others.
+        assert!(matches!(ask(&d, 3), Err(Refusal::TooMany)));
+        assert!(!leads(codes[2]), "void all the same");
+
+        let both = Register::new(&host, "a", "1", true, 1, unix_time());
+        assert!(matches!(again.register(both, ip(1)), Err(Refusal::Invalid)));
+    }
+
+    #[test]
     fn requests_must_be_fresh_and_genuine() {
         let d = directory(Limits::default());
         let host = SecretKey::generate();
-        let old = Register::new(&host, "a", "1", false, unix_time() - 1000);
+        let old = Register::new(&host, "a", "1", false, 0, unix_time() - 1000);
         assert!(matches!(d.register(old, ip(1)), Err(Refusal::Clock { .. })));
-        let mut forged = Register::new(&host, "a", "1", false, unix_time());
+        let mut forged = Register::new(&host, "a", "1", false, 0, unix_time());
         forged.host = SecretKey::generate().public();
         assert!(matches!(d.register(forged, ip(1)), Err(Refusal::Invalid)));
-        let odd = Register::new(&host, "a b\n", "1", false, unix_time());
+        let odd = Register::new(&host, "a b\n", "1", false, 0, unix_time());
         assert!(matches!(d.register(odd, ip(1)), Err(Refusal::Invalid)));
         assert!(matches!(d.close(Close::new(&host, 0)), Err(Refusal::Clock { .. })));
     }
@@ -377,7 +429,7 @@ mod tests {
     #[test]
     fn limits_hold() {
         let new = |d: &Directory, from| {
-            d.register(Register::new(&SecretKey::generate(), "a", "1", false, unix_time()), ip(from)).err()
+            d.register(Register::new(&SecretKey::generate(), "a", "1", false, 0, unix_time()), ip(from)).err()
         };
         let d = directory(Limits { hosts: 5, hosts_per_ip: 3, ..Default::default() });
         assert_eq!((0..4).filter(|_| new(&d, 1).is_none()).count(), 3);
@@ -389,7 +441,8 @@ mod tests {
     fn guessing_is_slow() {
         let d = directory(Limits::default());
         let host = SecretKey::generate();
-        let code = d.register(Register::new(&host, "a", "1", false, unix_time()), ip(1)).ok().unwrap().code;
+        let code =
+            d.register(Register::new(&host, "a", "1", false, 0, unix_time()), ip(1)).ok().unwrap().code;
         let guess = |n: u8, from| d.join(join(Code::from_hash(&[n; 32]), "a", "1"), ip(from)).err().unwrap();
         for n in 0..10 {
             assert!(matches!(guess(n, 7), Refusal::NotFound));
@@ -399,6 +452,30 @@ mod tests {
         for _ in 0..50 {
             assert!(d.join(join(code, "a", "1"), ip(8)).is_ok(), "right codes cost nothing");
         }
+    }
+
+    /// However many guess, others can still join.
+    #[test]
+    fn guessers_do_not_lock_out_the_rest() {
+        let slow = |burst| Rate { burst, every: Duration::from_secs(3600) };
+        let d = directory(Limits { all_misses: slow(20), ..Default::default() });
+        let host = SecretKey::generate();
+        let code =
+            d.register(Register::new(&host, "a", "1", false, 0, unix_time()), ip(1)).ok().unwrap().code;
+        let nobody = Code::from_hash(&[1; 32]);
+        let mut guesses = 0;
+        // A /48 has 65536 of these.
+        for n in 0..100u16 {
+            let from = std::net::Ipv6Addr::new(0x2001, 0xdb8, 7, n, 0, 0, 0, 1).into();
+            guesses += (0..10)
+                .filter(|_| matches!(d.join(join(nobody, "a", "1"), from), Err(Refusal::NotFound)))
+                .count();
+        }
+        assert_eq!(guesses, 20, "then their network as a whole has to wait");
+        assert!(d.join(join(code, "a", "1"), ip(8)).is_ok());
+        assert!(d.join(join(code, "a", "1"), ip(8)).is_ok(), "right codes still cost nothing");
+        assert!(matches!(d.join(join(nobody, "a", "1"), ip(8)), Err(Refusal::NotFound)));
+        assert!(matches!(d.join(join(code, "a", "1"), ip(9)), Err(Refusal::TooMany)), "one try per network");
     }
 
     #[test]

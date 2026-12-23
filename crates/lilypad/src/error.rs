@@ -23,10 +23,18 @@ pub enum Error {
         host: String,
     },
     HostFull,
+    /// The host lets nobody new in at the moment.
+    HostNotOpen,
+    /// The host has removed this guest.
+    Kicked,
     /// The host closed the game, or was lost.
     HostGone,
     /// The host exists but could not be reached in time.
     TimedOut,
+    /// No new code: this host has an identity file, and with it always the same.
+    CodeIsPermanent,
+    /// No new code: the lilypad server is older than 0.1.1.
+    ServerTooOld,
     /// Something on this computer: a port, a file. The text is technical.
     Local(String),
 }
@@ -55,8 +63,12 @@ impl fmt::Display for Error {
                 );
             }
             Error::HostFull => "That game is full.",
+            Error::HostNotOpen => "That game is not letting anybody new in at the moment.",
+            Error::Kicked => "The host removed you from the game.",
             Error::HostGone => "The host has closed the game or lost their connection.",
             Error::TimedOut => "The host could not be reached. Try again in a moment.",
+            Error::CodeIsPermanent => "This server always keeps its code.",
+            Error::ServerTooOld => "The online server is too old to give out a new code.",
             Error::Local(why) => return write!(f, "Something went wrong on this computer: {why}"),
         })
     }

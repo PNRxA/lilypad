@@ -1,5 +1,5 @@
 use crate::{
-    Error, Peer, PeerTable,
+    Error, Peer, PeerId, PeerTable,
     net::Directory,
     tunnel::pump,
     wire::{Code, HEARTBEAT},
@@ -11,15 +11,17 @@ use iroh::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    fs, io,
+    fs,
+    future::Future,
+    io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 use tokio::{
     net::{TcpSocket, TcpStream},
-    sync::{Semaphore, watch},
+    sync::{Notify, Semaphore, watch},
     task::JoinSet,
     time::{sleep, sleep_until, timeout},
 };
@@ -54,6 +56,9 @@ pub(crate) mod bye {
     pub const VERSION: u32 = 4;
     pub const CODE: u32 = 5;
     pub const NONSENSE: u32 = 6;
+    /// Since 0.1.1; older guests take these for `CLOSED`.
+    pub const KICKED: u32 = 7;
+    pub const NOT_NOW: u32 = 8;
 }
 
 #[derive(Clone, Debug)]
@@ -77,7 +82,7 @@ impl Default for HostOptions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostStatus {
     Starting,
-    /// Friends can join.
+    /// Friends can join, unless the game has closed its doors with [`Hosting::set_open`].
     Online,
     /// Not reachable for new guests at the moment; trying again by itself. Those with a direct connection play on.
     Retrying(Error),
@@ -85,15 +90,67 @@ pub enum HostStatus {
     Failed(Error),
 }
 
+/// What the game sees, all at once.
+#[derive(Clone)]
+struct Shown {
+    code: Option<Code>,
+    status: HostStatus,
+    /// Counts the codes asked for by the game. What the server says about an earlier one is out of date.
+    round: u64,
+    /// Does the server know about new codes? `None` until it has answered.
+    renews: Option<bool>,
+    open: bool,
+}
+
 struct State {
-    code: watch::Sender<Option<Code>>,
-    status: watch::Sender<HostStatus>,
+    shown: watch::Sender<Shown>,
+    renew: Notify,
+    /// Taken before `shown` where both are needed.
     guests: Mutex<HashMap<usize, Connection>>,
 }
 
 impl State {
-    fn guests(&self) -> std::sync::MutexGuard<'_, HashMap<usize, Connection>> {
+    fn new() -> State {
+        let shown = Shown { code: None, status: HostStatus::Starting, round: 0, renews: None, open: true };
+        State { shown: watch::Sender::new(shown), renew: Notify::new(), guests: Mutex::default() }
+    }
+    fn guests(&self) -> MutexGuard<'_, HashMap<usize, Connection>> {
         self.guests.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn round(&self) -> u64 {
+        self.shown.borrow().round
+    }
+    fn show(&self, status: HostStatus) {
+        self.shown.send_modify(|s| s.status = status);
+    }
+
+    /// Reports how `run` ended, also if it panicked or never got to its end.
+    async fn watch_over(self: Arc<Self>, run: impl Future<Output = Result<(), Error>>) {
+        struct Last(Arc<State>, Error);
+        impl Drop for Last {
+            fn drop(&mut self) {
+                self.0.show(HostStatus::Failed(self.1.clone()));
+            }
+        }
+        let mut last = Last(self, Error::Local("hosting has stopped".into()));
+        if let Err(e) = run.await {
+            tracing::warn!("cannot host: {e:?}");
+            last.1 = e;
+        }
+    }
+}
+
+/// A guest on the list, for as long as this value lives.
+struct Listed {
+    state: Arc<State>,
+    conn: Connection,
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        self.state.guests().remove(&self.conn.stable_id());
+        // If the connection has ended already, this changes nothing.
+        self.conn.close(VarInt::from_u32(bye::CLOSED), b"");
     }
 }
 
@@ -101,18 +158,20 @@ impl State {
 pub struct Hosting {
     state: Arc<State>,
     peers: PeerTable,
+    permanent: bool,
     stop: CancellationToken,
     _running: Arc<crate::Inner>,
 }
 
 impl Hosting {
-    /// The code for friends, once there is one. It stays the same while this value lives.
+    /// The code for friends, once there is one. It stays the same while this value lives, unless
+    /// [`Hosting::new_code`] is called.
     pub fn code(&self) -> Option<Code> {
-        *self.state.code.borrow()
+        self.state.shown.borrow().code
     }
 
     pub fn status(&self) -> HostStatus {
-        self.state.status.borrow().clone()
+        self.state.shown.borrow().status.clone()
     }
 
     /// Everyone connected at the moment.
@@ -120,13 +179,69 @@ impl Hosting {
         self.state.guests().values().map(|c| self.peers.describe(c)).collect()
     }
 
+    /// Ends the connection of this guest, who is told so ([`Error::Kicked`]). False if there is no such guest.
+    ///
+    /// They can come back with the same code. To keep somebody out, call [`Hosting::new_code`] first and then this.
+    pub fn kick(&self, guest: PeerId) -> bool {
+        let mut guests = self.state.guests();
+        let before = guests.len();
+        guests.retain(|_, conn| {
+            let stays = conn.remote_id() != guest.0;
+            if !stays {
+                conn.close(VarInt::from_u32(bye::KICKED), b"");
+            }
+            stays
+        });
+        guests.len() < before
+    }
+
+    /// Whether new guests may come in; they may at first. Those who are in play on either way, but cannot come
+    /// back after losing their connection. The others are told [`Error::HostNotOpen`].
+    pub fn set_open(&self, open: bool) {
+        // With this lock nobody is halfway in.
+        let _guests = self.state.guests();
+        self.state.shown.send_modify(|s| s.open = open);
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.state.shown.borrow().open
+    }
+
+    /// Gets another code. From now on the old one lets nobody in; guests who are in play on.
+    ///
+    /// Until the new one is there, `code()` is `None` and `status()` is [`HostStatus::Starting`]. Fails at once,
+    /// leaving the code as it is, for hosts with an identity file ([`Error::CodeIsPermanent`]), and if the
+    /// lilypad server is older than 0.1.1 ([`Error::ServerTooOld`]). The server allows an address some 20 new
+    /// codes at once, and then one every 10 seconds.
+    pub fn new_code(&self) -> Result<(), Error> {
+        if self.permanent {
+            return Err(Error::CodeIsPermanent);
+        }
+        let _guests = self.state.guests();
+        let now = self.state.shown.borrow().clone();
+        match (now.status, now.renews) {
+            (HostStatus::Failed(e), _) => return Err(e),
+            (_, Some(false)) => return Err(Error::ServerTooOld),
+            // There has not been one yet, so nobody can have it.
+            (_, None) => return Ok(()),
+            (_, Some(true)) => {}
+        }
+        self.state
+            .shown
+            .send_modify(|s| (s.round, s.code, s.status) = (s.round + 1, None, HostStatus::Starting));
+        self.state.renew.notify_one();
+        Ok(())
+    }
+
     /// Waits until friends can join. Works in any async runtime.
     pub async fn online(&self) -> Result<Code, Error> {
-        let mut status = self.state.status.subscribe();
-        let settled = status.wait_for(|s| matches!(s, HostStatus::Online | HostStatus::Failed(_))).await;
+        let mut shown = self.state.shown.subscribe();
+        let settled =
+            shown.wait_for(|s| matches!(s.status, HostStatus::Online | HostStatus::Failed(_))).await;
         match settled.as_deref() {
-            Ok(HostStatus::Failed(e)) => Err(e.clone()),
-            _ => self.code().ok_or(Error::HostGone),
+            Ok(Shown { status: HostStatus::Failed(e), .. }) => Err(e.clone()),
+            Ok(Shown { code: Some(code), .. }) => Ok(*code),
+            _ => Err(Error::HostGone),
         }
     }
 
@@ -151,20 +266,12 @@ pub(crate) struct Host {
 
 impl Host {
     pub fn start(self, running: Arc<crate::Inner>) -> Hosting {
-        let state = Arc::new(State {
-            code: watch::Sender::new(None),
-            status: watch::Sender::new(HostStatus::Starting),
-            guests: Mutex::default(),
-        });
+        let state = Arc::new(State::new());
         let stop = running.stop.child_token();
-        let (s, token, peers) = (state.clone(), stop.clone(), self.peers.clone());
-        running.spawn(async move {
-            if let Err(e) = self.run(&s, token).await {
-                tracing::warn!("cannot host: {e:?}");
-                s.status.send_replace(HostStatus::Failed(e));
-            }
-        });
-        Hosting { state, peers, stop, _running: running }
+        let (peers, permanent) = (self.peers.clone(), self.options.identity.is_some());
+        let (s, token) = (state.clone(), stop.clone());
+        running.spawn(async move { s.clone().watch_over(self.run(&s, token)).await });
+        Hosting { state, peers, permanent, stop, _running: running }
     }
 
     async fn run(self, state: &Arc<State>, stop: CancellationToken) -> Result<(), Error> {
@@ -176,17 +283,26 @@ impl Host {
         };
         let retrying = |e: Error| {
             tracing::debug!("not online: {e:?}");
-            state.status.send_replace(HostStatus::Retrying(e));
+            state.show(HostStatus::Retrying(e));
         };
         let keep = self.options.identity.is_some();
-        let register = || self.directory.register(&key, &self.game, &self.version, keep);
-        let first = loop {
+        let register = async |host: &Host| {
+            let round = state.round();
+            let answer = host.directory.register(&key, &host.game, &host.version, keep, round).await;
+            if let Ok(r) = &answer {
+                state.shown.send_modify(|s| s.renews = Some(r.renews));
+            }
+            // Only a server that has been replaced by an older one refuses this.
+            let refused = |e| if round > 0 && matches!(e, Error::Local(_)) { Error::ServerTooOld } else { e };
+            (round, answer.map_err(refused))
+        };
+        let (round, first) = loop {
             let answer = tokio::select! {
                 _ = stop.cancelled() => return Ok(()),
-                answer = register() => answer,
+                answer = register(&self) => answer,
             };
-            match answer {
-                Ok(first) => break first,
+            match answer.1 {
+                Ok(first) => break (answer.0, first),
                 Err(e @ (Error::Local(_) | Error::ServerNotTrusted)) => return Err(e),
                 Err(e) => retrying(e),
             }
@@ -200,7 +316,7 @@ impl Host {
         let mut relay = endpoint.home_relay_status();
         let connected = |relay: &[iroh::endpoint::RelayStatus]| relay.iter().any(|r| r.is_connected());
         let mut linked = connected(&relay.get());
-        let mut registered: Result<Code, Error> = Ok(first.code);
+        let mut registered: (u64, Result<Code, Error>) = (round, Ok(first.code));
         let mut renewed = Instant::now();
         let mut next = tokio::time::Instant::now() + HEARTBEAT;
         let mut linked_by = Some(next);
@@ -210,10 +326,15 @@ impl Host {
         let cut = CancellationToken::new();
 
         loop {
-            match &registered {
+            match &registered.1 {
+                // The game wants another one by now.
+                Ok(_) if registered.0 != state.round() => {}
                 Ok(code) if linked => {
-                    state.code.send_replace(Some(*code));
-                    state.status.send_replace(HostStatus::Online);
+                    state.shown.send_modify(|s| {
+                        if s.round == registered.0 {
+                            (s.code, s.status) = (Some(*code), HostStatus::Online);
+                        }
+                    });
                     linked_by = None;
                 }
                 // On the first attempt it only takes a moment.
@@ -228,29 +349,25 @@ impl Host {
                         let before = std::mem::replace(&mut linked, connected(&now));
                         if before && !linked {
                             // Perhaps the server has restarted, and forgotten us.
-                            registered = Err(Error::ServerUnreachable);
+                            registered.1 = Err(Error::ServerUnreachable);
                             next = tokio::time::Instant::now();
                         }
                     }
                     Err(_) => return Err(Error::Local("the network endpoint stopped".into())),
                 },
+                _ = state.renew.notified() => next = tokio::time::Instant::now(),
                 _ = sleep_until(next) => {
                     let answer = tokio::select! {
                         _ = stop.cancelled() => break,
-                        answer = host.directory.register(&key, &host.game, &host.version, keep) => answer,
+                        answer = register(&host) => answer,
                     };
-                    next = tokio::time::Instant::now() + if answer.is_ok() { HEARTBEAT } else { RETRY };
-                    registered = match answer {
-                        Ok(r) => {
-                            if renewed.elapsed() > RENEW {
-                                renewed = Instant::now();
-                                let config = host.directory.relay(&r.relay)?;
-                                endpoint.insert_relay(config.url.clone(), config).await;
-                            }
-                            Ok(r.code)
-                        }
-                        Err(e) => Err(e),
-                    };
+                    next = tokio::time::Instant::now() + if answer.1.is_ok() { HEARTBEAT } else { RETRY };
+                    if let Ok(r) = &answer.1 && renewed.elapsed() > RENEW {
+                        renewed = Instant::now();
+                        let config = host.directory.relay(&r.relay)?;
+                        endpoint.insert_relay(config.url.clone(), config).await;
+                    }
+                    registered = (answer.0, answer.1.map(|r| r.code));
                 }
                 Some(_) = guests.join_next() => {}
                 incoming = endpoint.accept() => {
@@ -266,13 +383,12 @@ impl Host {
                         let hello = timeout(HELLO_TIME, async {
                             let conn = incoming.await.ok()?;
                             let first = conn.accept_bi().await.ok()?;
-                            host.welcome(&conn, first, &state).await.then_some(conn)
+                            host.welcome(conn, first, state).await
                         });
                         let guest = hello.await.ok().flatten();
                         drop(permit);
-                        if let Some(conn) = guest {
-                            host.serve(&conn, &cut).await;
-                            state.guests().remove(&conn.stable_id());
+                        if let Some(guest) = guest {
+                            host.serve(&guest.conn, &cut).await;
                         }
                     });
                 }
@@ -293,38 +409,46 @@ impl Host {
         Ok(())
     }
 
-    /// Checks a new guest and answers. True if they may stay; they are on the list then.
-    async fn welcome(&self, conn: &Connection, hello: (SendStream, RecvStream), state: &State) -> bool {
-        let (mut send, mut recv) = hello;
-        let refuse = |code: u32, reason: &str| {
-            conn.close(VarInt::from_u32(code), reason.as_bytes());
-            false
-        };
+    /// Checks a new guest and answers. If they may stay, they are on the list then.
+    async fn welcome(
+        &self,
+        conn: Connection,
+        (mut send, mut recv): (SendStream, RecvStream),
+        state: Arc<State>,
+    ) -> Option<Listed> {
         let hello = recv.read_to_end(1024).await.ok();
-        let Some(hello) = hello.and_then(|h| serde_json::from_slice::<Hello>(&h).ok()) else {
-            return refuse(bye::NONSENSE, "");
-        };
-        if hello.game != self.game {
-            return refuse(bye::GAME, "");
-        }
-        if Some(hello.code) != *state.code.borrow() {
-            return refuse(bye::CODE, "");
-        }
-        if hello.version != self.version {
-            return refuse(bye::VERSION, &self.version);
-        }
-        {
+        let hello = hello.and_then(|h| serde_json::from_slice::<Hello>(&h).ok());
+        let enter = || {
+            let hello = hello.ok_or(bye::NONSENSE)?;
+            // Held until they are on the list, so that a change of code or doors counts at once.
             let mut guests = state.guests();
-            if guests.len() >= self.options.max_guests {
-                return refuse(bye::FULL, "");
+            let shown = state.shown.borrow();
+            if hello.game != self.game {
+                Err(bye::GAME)
+            } else if Some(hello.code) != shown.code {
+                Err(bye::CODE)
+            } else if hello.version != self.version {
+                Err(bye::VERSION)
+            } else if !shown.open {
+                Err(bye::NOT_NOW)
+            } else if guests.len() >= self.options.max_guests {
+                Err(bye::FULL)
+            } else {
+                guests.insert(conn.stable_id(), conn.clone());
+                Ok(())
             }
-            guests.insert(conn.stable_id(), conn.clone());
+        };
+        if let Err(code) = enter() {
+            let reason = if code == bye::VERSION { &*self.version } else { "" };
+            conn.close(VarInt::from_u32(code), reason.as_bytes());
+            return None;
         }
-        // From here on the caller takes them off the list again, also if this fails.
-        let _ = send.write_all(b"1").await;
+        // Whatever goes wrong from here on, this takes them off the list again.
+        let guest = Listed { state, conn };
+        send.write_all(b"1").await.ok()?;
         let _ = send.finish();
-        tracing::info!("guest {} joined", crate::PeerId(conn.remote_id()));
-        true
+        tracing::info!("guest {} joined", PeerId(guest.conn.remote_id()));
+        Some(guest)
     }
 
     /// Connects a guest's streams to the game server until the guest is gone.
@@ -338,7 +462,7 @@ impl Host {
                 stream = conn.accept_bi() => match stream {
                     Ok(stream) => stream,
                     Err(e) => {
-                        tracing::info!("guest {} left: {e}", crate::PeerId(conn.remote_id()));
+                        tracing::info!("guest {} left: {e}", PeerId(conn.remote_id()));
                         break;
                     }
                 },
@@ -375,17 +499,11 @@ impl Host {
             socket.bind(SocketAddr::new(source, 0))?;
             let from = socket.local_addr()?;
             self.peers.insert(from, conn);
-            match socket.connect(self.target).await {
-                Ok(tcp) => Ok((tcp, from)),
-                Err(e) => {
-                    self.peers.ended(from);
-                    Err(e)
-                }
-            }
+            let forget = Forget(&self.peers, from);
+            Ok((socket.connect(self.target).await?, forget))
         };
-        match attempt.await as io::Result<(TcpStream, SocketAddr)> {
-            Ok((tcp, from)) => {
-                let _forget = Forget(&self.peers, from);
+        match attempt.await as io::Result<(TcpStream, Forget)> {
+            Ok((tcp, _forget)) => {
                 pump(tcp, send, recv).await;
             }
             Err(e) => {
@@ -416,24 +534,116 @@ pub(crate) async fn close(endpoint: &Endpoint) {
     let _ = timeout(Duration::from_secs(1), endpoint.close()).await;
 }
 
-/// The key in this file, or a new one.
+/// The key in this file, or a new one. The file is there with all of its content or not at all, and what is there
+/// is never replaced.
 pub fn identity(path: &Path) -> io::Result<SecretKey> {
-    match fs::read_to_string(path) {
-        Ok(text) => text.trim().parse().map_err(|_| io::Error::other("it does not contain a key")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if let Some(dir) = path.parent() {
-                fs::create_dir_all(dir)?;
-            }
-            let key = SecretKey::generate();
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
+    if let Some(key) = read_key(path)? {
+        return Ok(key);
+    }
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let key = SecretKey::generate();
+    let draft = dir.join(format!(".lilypad-{}.new", key.public().fmt_short()));
+    let written = write_key(&key, &draft).and_then(|()| {
+        // Unlike renaming, this fails if somebody else was quicker.
+        fs::hard_link(&draft, path).or_else(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => Err(e),
+            _ if path.try_exists()? => Err(io::ErrorKind::AlreadyExists.into()),
+            // A file system without hard links.
+            _ => fs::rename(&draft, path),
+        })
+    });
+    let _ = fs::remove_file(&draft);
+    match written {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read_key(path)?.ok_or(e),
+        Err(e) => Err(e),
+        Ok(()) => {
             #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            let mut file = options.open(path)?;
-            io::Write::write_all(&mut file, data_encoding::HEXLOWER.encode(&key.to_bytes()).as_bytes())?;
-            file.sync_all()?;
+            let _ = fs::File::open(dir).and_then(|d| d.sync_all());
             Ok(key)
         }
+    }
+}
+
+fn read_key(path: &Path) -> io::Result<Option<SecretKey>> {
+    match fs::read_to_string(path) {
+        Ok(text) => text.trim().parse().map(Some).map_err(|_| io::Error::other("it does not contain a key")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+fn write_key(key: &SecretKey, path: &Path) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    io::Write::write_all(&mut file, data_encoding::HEXLOWER.encode(&key.to_bytes()).as_bytes())?;
+    file.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panic_is_not_kept_quiet() {
+        let state = Arc::new(State::new());
+        let failed = || matches!(state.shown.borrow().status, HostStatus::Failed(_));
+        assert!(!failed());
+        assert!(tokio::spawn(state.clone().watch_over(async { panic!("on purpose") })).await.is_err());
+        assert!(failed());
+
+        // Nor the end of the runtime.
+        let state = Arc::new(State::new());
+        let task = tokio::spawn(state.clone().watch_over(std::future::pending()));
+        tokio::task::yield_now().await;
+        task.abort();
+        assert!(task.await.is_err());
+        assert!(matches!(state.shown.borrow().status, HostStatus::Failed(_)));
+    }
+
+    #[tokio::test]
+    async fn new_codes_are_refused_at_once() {
+        let server = crate::ServerAddr { host: "127.0.0.1".into(), port: 1, pin: Some([1; 32]) };
+        let config = crate::Config { server, game: "a".into(), version: "1".into() };
+        let lily = crate::Lilypad::new(config).unwrap();
+        let target = (Ipv4Addr::LOCALHOST, 1).into();
+        let hosting = lily.host(target, HostOptions::default());
+        assert_eq!(hosting.new_code(), Ok(()), "nobody has seen one yet");
+        // As if a server of the first version had answered.
+        hosting.state.shown.send_modify(|s| s.renews = Some(false));
+        assert_eq!(hosting.new_code(), Err(Error::ServerTooOld));
+        assert_eq!(hosting.state.round(), 0);
+        let identity = std::env::temp_dir().join(format!("lilypad-permanent-{}", std::process::id()));
+        let hosting =
+            lily.host(target, HostOptions { identity: Some(identity.clone()), ..Default::default() });
+        assert_eq!(hosting.new_code(), Err(Error::CodeIsPermanent));
+        drop(hosting);
+        lily.shut_down(Duration::from_secs(20));
+        let _ = fs::remove_file(identity);
+    }
+
+    #[test]
+    fn everybody_gets_the_same_identity() {
+        let dir = std::env::temp_dir().join(format!("lilypad-identity-{}", std::process::id()));
+        let path = dir.join("deep/id");
+        let keys: Vec<_> = std::thread::scope(|s| {
+            let tasks: Vec<_> = (0..16).map(|_| s.spawn(|| identity(&path).unwrap().to_bytes())).collect();
+            tasks.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(keys.iter().all(|k| *k == keys[0]));
+        assert_eq!(identity(&path).unwrap().to_bytes(), keys[0]);
+        assert_eq!(fs::read_dir(dir.join("deep")).unwrap().count(), 1, "no drafts left");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        fs::write(&path, "junk").unwrap();
+        assert!(identity(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "junk", "left alone");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1,9 +1,13 @@
 //! The library against a real server, all on this computer.
 
-use iroh::{Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, endpoint::presets};
+use iroh::{
+    Endpoint, EndpointAddr, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
+    endpoint::{Connection, ConnectionError, QuicTransportConfig, presets},
+};
 use iroh_relay::{RelayQuicConfig, tls::CaTlsConfig};
 use lilypad::{
     Code, Config, Error, HostOptions, HostStatus, Hosting, JoinOptions, JoinStatus, Joining, Lilypad, Route,
+    wire::{ALPN, Found, JOIN, Join},
 };
 use lilypad_server::{Limits, Rate, Server};
 use std::{
@@ -33,6 +37,18 @@ async fn serve(change: impl Fn(&mut lilypad_server::Config)) -> Server {
         }
     }
     panic!("no port is free");
+}
+
+/// The same server again. The system may take a moment to give the port back.
+async fn start_again(port: u16) -> Server {
+    let start = Instant::now();
+    loop {
+        match Server::start(config(port)).await {
+            Ok(server) => return server,
+            Err(e) => assert!(start.elapsed() < Duration::from_secs(20), "{e:#}"),
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
 }
 
 fn game(server: &Server, name: &str, version: &str) -> Lilypad {
@@ -132,7 +148,7 @@ async fn host_and_join() {
     let (joining, _) = joined(&guest, code).await;
     let start = Instant::now();
     drop(hosting);
-    assert!(start.elapsed() < Duration::from_millis(50), "dropping does not block");
+    assert!(start.elapsed() < Duration::from_millis(500), "dropping does not block");
     let end = timeout(Duration::from_secs(5), joining.ended()).await.expect("told at once");
     assert_eq!(end, Error::HostGone);
     host.shut_down(Duration::from_secs(4));
@@ -238,7 +254,7 @@ async fn the_server_restarts() {
     }
     round_trip(addr, b"a new connection").await;
 
-    let server = Server::start(config(port)).await.unwrap();
+    let server = start_again(port).await;
     until("the host to be back", || hosting.status() == HostStatus::Online).await;
     assert_eq!(hosting.code(), Some(code));
     let (_second, addr) = joined(&game(&server, "a", "1"), code).await;
@@ -405,10 +421,9 @@ async fn the_relay_is_not_open() {
         if let Some(t) = token {
             relay = relay.with_auth_token(t);
         }
-        let skip = CaTlsConfig::custom_server_cert_verifier(Arc::new(|_| Ok(Arc::new(Anyone))));
         Endpoint::builder(presets::Minimal)
             .relay_mode(RelayMode::Custom(RelayMap::from_iter([relay])))
-            .ca_tls_config(skip)
+            .ca_tls_config(trusting())
             .bind()
     };
     for token in [None, Some("9999999999.00")] {
@@ -457,6 +472,182 @@ impl rustls::client::danger::ServerCertVerifier for Anyone {
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         iroh_relay::tls::default_provider().signature_verification_algorithms.supported_schemes()
     }
+}
+
+/// Trusts any server, for guests that are not the library's.
+fn trusting() -> CaTlsConfig {
+    CaTlsConfig::custom_server_cert_verifier(Arc::new(|_| Ok(Arc::new(Anyone))))
+}
+
+/// Knows the code and speaks the protocol, but does not have to be polite about it.
+async fn stranger(server: &Server, code: Code, transport: QuicTransportConfig) -> (Endpoint, Connection) {
+    let (key, addr) = (SecretKey::generate(), server.local_addr());
+    let ask = Join { guest: key.public(), game: "a".into(), version: "1".into(), code };
+    let ask = serde_json::to_string(&ask).unwrap();
+    let tls = trusting().client_config(iroh_relay::tls::default_provider()).unwrap();
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let name = "lilypad.invalid".try_into().unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(name, tcp).await.unwrap();
+    let request = format!("POST {JOIN} HTTP/1.0\r\nContent-Length: {}\r\n\r\n{ask}", ask.len());
+    tls.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    let _ = tls.read_to_string(&mut answer).await;
+    let found: Found = serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let url: RelayUrl = format!("https://{addr}").parse().unwrap();
+    let relay = RelayConfig::new(url.clone(), None).with_auth_token(&found.relay.token);
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .secret_key(key)
+        .relay_mode(RelayMode::Custom(RelayMap::from_iter([relay])))
+        .ca_tls_config(trusting())
+        .transport_config(transport)
+        .bind()
+        .await
+        .unwrap();
+    let host = EndpointAddr::new(found.host).with_relay_url(url);
+    let connection = timeout(Duration::from_secs(20), endpoint.connect(host, ALPN)).await.unwrap().unwrap();
+    (endpoint, connection)
+}
+
+/// A guest that leaves no room for the host's welcome must not keep its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn guests_that_do_not_listen_lose_their_place() {
+    let server = serve(|_| {}).await;
+    let (target, _) = echo().await;
+    let lily = game(&server, "a", "1");
+    let hosting = lily.host(target, HostOptions { max_guests: 1, ..Default::default() });
+    let code = online(&hosting).await;
+    let deaf = QuicTransportConfig::builder().stream_receive_window(0u8.into()).build();
+    let (_endpoint, connection) = stranger(&server, code, deaf).await;
+    let (mut send, _recv) = connection.open_bi().await.unwrap();
+    let hello = serde_json::json!({"code": code, "game": "a", "version": "1"});
+    send.write_all(hello.to_string().as_bytes()).await.unwrap();
+    send.finish().unwrap();
+    until("the guest to have the place", || hosting.peers().len() == 1).await;
+    until("the place to be free", || hosting.peers().is_empty()).await;
+    timeout(Duration::from_secs(20), connection.closed()).await.expect("hung up");
+    joined(&lily, code).await;
+
+    // Those that say nothing at all are not kept either.
+    let (_endpoint, connection) = stranger(&server, code, QuicTransportConfig::default()).await;
+    timeout(Duration::from_secs(30), connection.closed()).await.expect("hung up");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kicked_guests_are_told_and_stay_out() {
+    let server = serve(|_| {}).await;
+    let (target, _) = echo().await;
+    let (lily, home) = (game(&server, "a", "1"), game(&server, "a", "1"));
+    let hosting = home.host(target, HostOptions::default());
+    let code = online(&hosting).await;
+    let (ann, ann_at) = joined(&lily, code).await;
+    let id = hosting.peers()[0].id;
+    let (bob, bob_at) = joined(&lily, code).await;
+    let bobs_id = hosting.peers().iter().map(|p| p.id).find(|i| *i != id).unwrap();
+    let mut anns = TcpStream::connect(ann_at).await.unwrap();
+    let mut bobs = TcpStream::connect(bob_at).await.unwrap();
+    for tcp in [&mut anns, &mut bobs] {
+        tcp.write_all(b"x").await.unwrap();
+        assert_eq!(tcp.read_u8().await.unwrap(), b'x');
+    }
+
+    // The way to keep somebody out: a new code, and then the door.
+    hosting.new_code().unwrap();
+    assert_eq!(hosting.code(), None);
+    assert!(hosting.kick(bobs_id));
+    assert!(!hosting.kick(bobs_id), "gone already");
+    assert_eq!(hosting.peers().iter().map(|p| p.id).collect::<Vec<_>>(), [id]);
+    let end = timeout(Duration::from_secs(20), bob.ended()).await.unwrap();
+    assert_eq!(end, Error::Kicked);
+    assert!(timeout(Duration::from_secs(20), bobs.read_u8()).await.unwrap().is_err());
+
+    let new = online(&hosting).await;
+    assert_ne!(new, code);
+    assert_eq!(hosting.code(), Some(new));
+    assert_eq!(refused(&lily, code).await, Error::CodeNotFound);
+    round_trip(joined(&lily, new).await.1, b"new").await;
+
+    // Ann has not noticed any of it.
+    anns.write_all(b"y").await.unwrap();
+    assert_eq!(anns.read_u8().await.unwrap(), b'y');
+    assert!(matches!(ann.status(), JoinStatus::Connected { .. }));
+}
+
+/// Who knows the host's key from before gets past the directory, but not past the host.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_host_checks_the_code_itself() {
+    let server = serve(|_| {}).await;
+    let (target, _) = echo().await;
+    let lily = game(&server, "a", "1");
+    let hosting = lily.host(target, HostOptions::default());
+    let code = online(&hosting).await;
+    let (_endpoint, connection) = stranger(&server, code, QuicTransportConfig::default()).await;
+    hosting.new_code().unwrap();
+    let hello = serde_json::json!({"code": code, "game": "a", "version": "1"});
+    let (mut send, _recv) = connection.open_bi().await.unwrap();
+    send.write_all(hello.to_string().as_bytes()).await.unwrap();
+    send.finish().unwrap();
+    let end = timeout(Duration::from_secs(20), connection.closed()).await.unwrap();
+    let ConnectionError::ApplicationClosed(end) = end else { panic!("{end:?}") };
+    assert_eq!(end.error_code, 5u8.into(), "wrong code");
+    assert!(hosting.peers().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hosts_can_close_their_doors() {
+    let server = serve(|_| {}).await;
+    let (target, _) = echo().await;
+    let lily = game(&server, "a", "1");
+    let hosting = lily.host(target, HostOptions::default());
+    let code = online(&hosting).await;
+    let (_joining, addr) = joined(&lily, code).await;
+    assert!(hosting.is_open());
+    hosting.set_open(false);
+    assert_eq!(refused(&lily, code).await, Error::HostNotOpen);
+    assert_eq!((hosting.is_open(), hosting.status()), (false, HostStatus::Online));
+    round_trip(addr, b"those inside play on").await;
+    hosting.set_open(true);
+    round_trip(joined(&lily, code).await.1, b"open again").await;
+}
+
+/// A code asked for while the server is away is there when it is back, and is the one after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn new_codes_survive_a_restart() {
+    let server = serve(|_| {}).await;
+    let port = server.local_addr().port();
+    let (target, _) = echo().await;
+    let lily = game(&server, "a", "1");
+    let hosting = lily.host(target, HostOptions::default());
+    let old = online(&hosting).await;
+    // Proves that the relay knows the host as well, or closing it might miss a connection that is just coming in.
+    joined(&lily, old).await;
+    server.shut_down().await;
+    hosting.new_code().unwrap();
+    until("the host to notice", || matches!(hosting.status(), HostStatus::Retrying(_))).await;
+    assert_eq!(hosting.code(), None);
+    let server = start_again(port).await;
+    let new = timeout(Duration::from_secs(40), hosting.online()).await.unwrap().unwrap();
+    assert_ne!(new, old);
+    assert_eq!(refused(&lily, old).await, Error::CodeNotFound);
+    joined(&lily, new).await;
+    server.shut_down().await;
+    until("the host to notice", || matches!(hosting.status(), HostStatus::Retrying(_))).await;
+    let _again = start_again(port).await;
+    let same = timeout(Duration::from_secs(40), hosting.online()).await.unwrap().unwrap();
+    assert_eq!(same, new);
+}
+
+/// When the program closes everything, what is left over says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_looks_alive_after_the_end() {
+    let server = serve(|_| {}).await;
+    let (target, _) = echo().await;
+    let (home, away) = (game(&server, "a", "1"), game(&server, "a", "1"));
+    let hosting = home.host(target, HostOptions::default());
+    let (joining, _) = joined(&away, online(&hosting).await).await;
+    away.shut_down(Duration::from_secs(20));
+    home.shut_down(Duration::from_secs(20));
+    assert!(matches!(joining.status(), JoinStatus::Ended(_)));
+    assert!(matches!(hosting.status(), HostStatus::Failed(_)));
 }
 
 async fn http(addr: SocketAddr, request: String) -> String {

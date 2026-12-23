@@ -149,6 +149,11 @@ pub fn valid_game(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b))
 }
 
+/// A version from somebody who may not keep to that.
+pub fn shorten(version: &str) -> String {
+    version.chars().filter(|c| !c.is_control()).take(48).collect()
+}
+
 pub fn valid_version(s: &str) -> bool {
     (1..=48).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic())
 }
@@ -161,9 +166,17 @@ pub struct Register {
     pub version: String,
     /// The host has a permanent key: hold its code for it while it is offline.
     pub keep: bool,
+    /// Counts up when the host wants another code; the one before is void then. Since 0.1.1, and not possible
+    /// together with `keep`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub round: u64,
     /// The server's clock, in seconds. Hosts learn it from [`Refusal::Clock`].
     pub time: u64,
     pub sig: String,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Takes it offline.
@@ -186,6 +199,9 @@ pub struct Join {
 pub struct Registered {
     pub code: Code,
     pub relay: Admission,
+    /// This server knows about [`Register::round`]. Those before 0.1.1 do not say so.
+    #[serde(default)]
+    pub renews: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -223,20 +239,20 @@ pub enum Refusal {
 }
 
 impl Register {
-    pub fn new(key: &SecretKey, game: &str, version: &str, keep: bool, time: u64) -> Self {
+    pub fn new(key: &SecretKey, game: &str, version: &str, keep: bool, round: u64, time: u64) -> Self {
         let (host, game, version) = (key.public(), game.to_string(), version.to_string());
-        let sig = sign(key, &Self::message(&host, &game, &version, keep, time));
-        Register { host, game, version, keep, time, sig }
+        let mut register = Register { host, game, version, keep, round, time, sig: String::new() };
+        register.sig = sign(key, &register.message());
+        register
     }
     pub fn is_genuine(&self) -> bool {
-        verify(
-            &self.host,
-            &Self::message(&self.host, &self.game, &self.version, self.keep, self.time),
-            &self.sig,
-        )
+        verify(&self.host, &self.message(), &self.sig)
     }
-    fn message(host: &EndpointId, game: &str, version: &str, keep: bool, time: u64) -> String {
-        format!("lilypad/1 register\n{host}\n{game}\n{version}\n{keep}\n{time}")
+    /// Without a round it is the same as in 0.1.0.
+    fn message(&self) -> String {
+        let Register { host, game, version, keep, round, time, .. } = self;
+        let round = if *round == 0 { String::new() } else { format!("\n{round}") };
+        format!("lilypad/1 register\n{host}\n{game}\n{version}\n{keep}\n{time}{round}")
     }
 }
 
@@ -306,15 +322,40 @@ mod tests {
         }
     }
 
+    /// Requests and answers without the new parts look the way 0.1.0 wrote them, and the other way round.
+    #[test]
+    fn the_first_version_is_understood() {
+        let key = SecretKey::from_bytes(&[1; 32]);
+        let r = Register::new(&key, "a", "1", true, 0, 5);
+        let old = format!("lilypad/1 register\n{}\na\n1\ntrue\n5", key.public());
+        assert_eq!(r.sig, sign(&key, &old));
+        let text = serde_json::to_string(&r).unwrap();
+        assert!(!text.contains("round"));
+        assert!(serde_json::from_str::<Register>(&text).unwrap().is_genuine());
+        let relay = Admission { token: "t".into(), udp_port: 1, udp_key: key.public() };
+        let relay = serde_json::to_value(relay).unwrap();
+        let answer = serde_json::json!({"code": "0000-0000", "relay": relay});
+        assert!(!serde_json::from_value::<Registered>(answer).unwrap().renews);
+    }
+
+    #[test]
+    fn versions_are_shortened() {
+        assert_eq!(shorten(&"é\n".repeat(100)), "é".repeat(48));
+    }
+
     #[test]
     fn registrations_are_signed() {
         let key = SecretKey::generate();
-        let mut r = Register::new(&key, "tumblefire", "14", false, 5);
+        let mut r = Register::new(&key, "tumblefire", "14", false, 0, 5);
         assert!(r.is_genuine());
         r.keep = true;
         assert!(!r.is_genuine());
-        r = Register::new(&key, "tumblefire", "14", false, 5);
+        r = Register::new(&key, "tumblefire", "14", false, 0, 5);
         r.version = "15".into();
+        assert!(!r.is_genuine());
+        r = Register::new(&key, "tumblefire", "14", false, 3, 5);
+        assert!(r.is_genuine());
+        r.round = 0;
         assert!(!r.is_genuine());
         let mut c = Close::new(&key, 5);
         assert!(c.is_genuine());

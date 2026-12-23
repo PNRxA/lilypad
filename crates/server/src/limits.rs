@@ -25,6 +25,20 @@ pub fn customer(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// The network around it: what one customer of a provider can have at most, or a small provider.
+pub fn network(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let [a, b, c, ..] = v6.segments();
+            Ipv6Addr::new(a, b, c, 0, 0, 0, 0, 0).into()
+        }
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            [a, b, c, 0].into()
+        }
+    }
+}
+
 /// So many at once, and one more every so often.
 #[derive(Clone, Copy, Debug)]
 pub struct Rate {
@@ -48,6 +62,16 @@ impl Meter {
     pub fn allows(&self, ip: IpAddr) -> bool {
         let limit = Instant::now() + self.rate.every * (self.rate.burst - 1);
         lock(&self.full_at).get(&customer(ip)).is_none_or(|t| *t <= limit)
+    }
+
+    /// Nothing taken lately. If there are too many addresses to tell, nobody is.
+    pub fn is_untouched(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut all = lock(&self.full_at);
+        if all.len() >= REMEMBERED {
+            all.retain(|_, t| *t > now);
+        }
+        all.get(&customer(ip)).map_or(all.len() < REMEMBERED, |t| *t <= now)
     }
 
     /// Takes one, if there is one left.
@@ -132,6 +156,16 @@ mod tests {
         assert!(m.take("192.0.2.1".parse().unwrap()));
         std::thread::sleep(Duration::from_millis(1050));
         assert!(m.take(a) && !m.take(a));
+    }
+
+    #[test]
+    fn too_many_addresses_to_tell_apart() {
+        let m = Meter::new(Rate { burst: 1, every: Duration::from_secs(3600) });
+        let ip = |n: usize| IpAddr::from([10, (n >> 16) as u8, (n >> 8) as u8, n as u8]);
+        assert!((0..REMEMBERED - 1).all(|n| m.take(ip(n))));
+        assert!(!m.is_untouched(ip(0)) && m.is_untouched(ip(REMEMBERED)));
+        m.take(ip(REMEMBERED - 1));
+        assert!(!m.is_untouched(ip(REMEMBERED)));
     }
 
     #[test]

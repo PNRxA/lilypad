@@ -181,7 +181,7 @@ impl Directory {
             Ok(Refusal::Clock { now }) => Failure::Clock(now),
             Ok(Refusal::NotFound) => Error::CodeNotFound.into(),
             Ok(Refusal::WrongGame) => Error::WrongGame.into(),
-            Ok(Refusal::Version { host }) => Error::VersionMismatch { host }.into(),
+            Ok(Refusal::Version { host }) => Error::VersionMismatch { host: shorten(&host) }.into(),
             Ok(Refusal::TooMany) => Error::TooManyAttempts.into(),
             Ok(Refusal::Full) => Error::ServerFull.into(),
             Ok(Refusal::Invalid) => Error::Local("the server refused the request".into()).into(),
@@ -211,8 +211,9 @@ impl Directory {
         game: &str,
         version: &str,
         keep: bool,
+        round: u64,
     ) -> Result<Registered, Error> {
-        self.ask_signed(REGISTER, |time| Register::new(key, game, version, keep, time)).await
+        self.ask_signed(REGISTER, |time| Register::new(key, game, version, keep, round, time)).await
     }
 
     pub async fn close(&self, key: &SecretKey) -> Result<(), Error> {
