@@ -74,6 +74,7 @@ pub struct Lilypad {
     directory: Arc<net::Directory>,
     config: Config,
     peers: PeerTable,
+    patience: Mutex<host::Patience>,
 }
 
 pub(crate) struct Inner {
@@ -173,7 +174,13 @@ impl Lilypad {
             tasks: TaskTracker::new(),
             stop: CancellationToken::new(),
         };
-        Ok(Lilypad { inner: Arc::new(inner), directory, config, peers: PeerTable::default() })
+        Ok(Lilypad {
+            inner: Arc::new(inner),
+            directory,
+            config,
+            peers: PeerTable::default(),
+            patience: Mutex::default(),
+        })
     }
 
     /// Puts the game server at `target` online. It should be a loopback address, or guests cannot be told apart.
@@ -191,6 +198,7 @@ impl Lilypad {
             version: self.config.version.clone(),
             target,
             options,
+            patience: *lock(&self.patience),
             peers: self.peers.clone(),
         };
         host.start(self.inner.clone())
@@ -212,6 +220,12 @@ impl Lilypad {
     /// first. Counts for what is hosted or joined from now on. With `relay_only` it is never asked.
     pub fn set_port_mapping(&self, on: bool) {
         self.directory.map_ports.store(on, Relaxed);
+    }
+
+    /// For tests: seconds that a guest may be without a connection to the game if it is full, and at first.
+    #[doc(hidden)]
+    pub fn set_patience(&self, full: u32, first: u32) {
+        *lock(&self.patience) = host::Patience { full, first };
     }
 
     /// For the game server, to tell guests of any [`Lilypad::host`] from the player at this computer.

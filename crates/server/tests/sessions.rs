@@ -997,6 +997,55 @@ async fn shutting_down_works_anywhere_and_twice() {
     timeout(soon, joining.ended()).await.unwrap();
 }
 
+/// Joins and does nothing more.
+#[tokio::test(flavor = "multi_thread")]
+async fn guests_who_never_play_are_let_go() {
+    let server = serve(|_| {}).await;
+    let (target, _) = echo().await;
+    let (home, away) = (game(&server, "a", "1"), game(&server, "a", "1"));
+    home.set_patience(5, 15);
+    let hosting = home.host(target, HostOptions::default());
+    let code = online(&hosting).await;
+    let (idle, _) = joined(&away, code).await;
+    let (slow, addr) = joined(&away, code).await;
+    sleep(Duration::from_secs(4)).await;
+    round_trip(addr, b"at last").await;
+    assert_eq!(timeout(Duration::from_secs(40), idle.ended()).await.expect("let go"), Error::NotUsed);
+    // Whoever has played may take a break, for longer than that.
+    sleep(Duration::from_secs(20)).await;
+    assert_eq!(hosting.peers().len(), 1);
+    assert!(matches!(slow.status(), JoinStatus::Connected { .. }));
+    round_trip(addr, b"back").await;
+}
+
+/// Only if somebody else wants the place, those without a connection to the game have to go sooner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_game_prefers_those_who_play() {
+    let server = serve(|_| {}).await;
+    let (target, _) = echo().await;
+    let (home, away) = (game(&server, "a", "1"), game(&server, "a", "1"));
+    home.set_patience(5, 100_000);
+    let hosting = home.host(target, HostOptions { max_guests: 2, ..Default::default() });
+    let code = online(&hosting).await;
+    let (plays, addr) = joined(&away, code).await;
+    let mut game = TcpStream::connect(addr).await.unwrap();
+    game.write_all(b"x").await.unwrap();
+    assert_eq!(game.read_u8().await.unwrap(), b'x');
+    let (idle, _) = joined(&away, code).await;
+    // Nobody else wants in.
+    sleep(Duration::from_secs(8)).await;
+    assert_eq!(hosting.peers().len(), 2);
+    let (_new, addr) = joined(&away, code).await;
+    let _new_plays = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(timeout(Duration::from_secs(20), idle.ended()).await.unwrap(), Error::NotUsed);
+    game.write_all(b"y").await.unwrap();
+    assert_eq!(game.read_u8().await.unwrap(), b'y');
+    // Both play now, one of them without saying anything.
+    sleep(Duration::from_secs(8)).await;
+    assert_eq!(refused(&away, code).await, Error::HostFull);
+    assert!(matches!(plays.status(), JoinStatus::Connected { .. }));
+}
+
 async fn http(addr: SocketAddr, request: String) -> String {
     let mut tcp = TcpStream::connect(addr).await.unwrap();
     tcp.write_all(request.as_bytes()).await.unwrap();

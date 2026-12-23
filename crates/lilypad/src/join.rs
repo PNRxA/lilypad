@@ -266,6 +266,8 @@ fn farewell(end: ConnectionError) -> Error {
         Error::Kicked
     } else if is(bye::NOT_NOW) {
         Error::HostNotOpen
+    } else if is(bye::NOT_USED) {
+        Error::NotUsed
     } else {
         Error::HostGone
     }

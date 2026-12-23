@@ -27,6 +27,8 @@ pub enum Error {
     HostNotOpen,
     /// The host has removed this guest.
     Kicked,
+    /// The game has not used the connection for minutes, so the host has closed it.
+    NotUsed,
     /// The host closed the game, or was lost.
     HostGone,
     /// The host exists but could not be reached in time.
@@ -72,6 +74,9 @@ impl fmt::Display for Error {
             Error::HostFull => "That game is full.",
             Error::HostNotOpen => "That game is not letting anybody new in at the moment.",
             Error::Kicked => "The host removed you from the game.",
+            Error::NotUsed => {
+                "The connection was closed because your game did not use it. Join again when you are ready to play."
+            }
             Error::HostGone => "The host has closed the game or lost their connection.",
             Error::TimedOut => "The host could not be reached. Try again in a moment.",
             Error::CodeIsPermanent => "This server always keeps its code.",

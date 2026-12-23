@@ -74,6 +74,8 @@ pub(crate) mod bye {
     /// Since 0.1.1; older guests take these for `CLOSED`.
     pub const KICKED: u32 = 7;
     pub const NOT_NOW: u32 = 8;
+    /// Since 0.1.4.
+    pub const NOT_USED: u32 = 9;
 }
 
 #[derive(Clone, Debug)]
@@ -83,7 +85,8 @@ pub struct HostOptions {
     /// Never connect directly, so guests do not see this computer's address. Slower.
     pub relay_only: bool,
     /// Keeps the host's key in this file (created if missing), and with it the code. For dedicated servers.
-    /// One file per running server; whoever has the file can pose as the server. Without it every session has
+    /// One file per world, not per computer: of two that run with the same key, guests reach only one. Whoever has
+    /// the file can pose as the server. Without it every session has
     /// a new key and a new code, so old codes let nobody in.
     pub identity: Option<PathBuf>,
 }
@@ -193,8 +196,53 @@ impl Porch {
     }
 }
 
+/// Ticks that a guest may be without a connection to the game server. Games connect right after joining, but
+/// somebody with the command line tool has to start theirs first, or takes a break.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Patience {
+    /// If the game is full and somebody else wants in.
+    pub full: u32,
+    /// In any case, for those who have never had one.
+    pub first: u32,
+}
+
+impl Default for Patience {
+    fn default() -> Self {
+        Patience { full: 60, first: 300 }
+    }
+}
+
+/// What a guest does with the place.
+#[derive(Default)]
+struct Usage {
+    /// Connections to the game server.
+    open: usize,
+    ever: bool,
+    /// Ticks without any.
+    idle: u32,
+}
+
+impl Usage {
+    fn begin(&mut self) {
+        (self.open, self.ever, self.idle) = (self.open + 1, true, 0);
+    }
+    fn end(&mut self) {
+        (self.open, self.idle) = (self.open - 1, 0);
+    }
+    fn tick(&mut self) {
+        self.idle = if self.open > 0 { 0 } else { self.idle + 1 };
+    }
+    fn is_over(&self, patience: Patience) -> bool {
+        !self.ever && self.idle >= patience.first
+    }
+    fn makes_room(&self, patience: Patience) -> bool {
+        self.idle >= patience.full
+    }
+}
+
 struct Seat {
     conn: Connection,
+    usage: Usage,
     /// Datagrams that had come from the guest by the last tick, and ticks since there was a new one.
     heard: u64,
     quiet: u32,
@@ -202,13 +250,18 @@ struct Seat {
 
 impl Seat {
     fn new(conn: Connection) -> Seat {
-        Seat { heard: conn.stats().udp_rx.datagrams, conn, quiet: 0 }
+        Seat { heard: conn.stats().udp_rx.datagrams, conn, usage: Usage::default(), quiet: 0 }
     }
     /// Once per `TICK`. Counted, not timed: when this computer has been asleep, nobody could be heard.
     fn tick(&mut self) {
         let heard = self.conn.stats().udp_rx.datagrams;
         self.quiet = if heard == self.heard { self.quiet + 1 } else { 0 };
         self.heard = heard;
+        self.usage.tick();
+    }
+    fn let_go(&self) {
+        tracing::info!("guest {} does not play and is let go", PeerId(self.conn.remote_id()));
+        self.conn.close(VarInt::from_u32(bye::NOT_USED), b"");
     }
     fn quiet(&self) -> u32 {
         if self.conn.stats().udp_rx.datagrams == self.heard { self.quiet } else { 0 }
@@ -233,6 +286,28 @@ impl Full {
             0..DOUBTFUL => Full::Really,
             GONE.. if waited >= LAST_CHANCE => Full::MakeRoom,
             _ => Full::Wait,
+        }
+    }
+}
+
+/// A connection of this guest to the game server, for as long as this value lives.
+struct InUse(Arc<State>, usize);
+
+impl InUse {
+    fn new(state: Arc<State>, conn: &Connection) -> InUse {
+        let id = conn.stable_id();
+        if let Some(seat) = state.guests().get_mut(&id) {
+            seat.usage.begin();
+        }
+        InUse(state, id)
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        // Once off the list, a guest does not get on it again.
+        if let Some(seat) = self.0.guests().get_mut(&self.1) {
+            seat.usage.end();
         }
     }
 }
@@ -375,6 +450,7 @@ pub(crate) struct Host {
     pub version: String,
     pub target: SocketAddr,
     pub options: HostOptions,
+    pub patience: Patience,
     pub peers: PeerTable,
 }
 
@@ -497,7 +573,14 @@ impl Host {
                     registered = (answer.0, answer.1.map(|r| r.code));
                 }
                 Some(_) = guests.join_next() => {}
-                _ = ticks.tick() => state.guests().values_mut().for_each(Seat::tick),
+                _ = ticks.tick() => state.guests().retain(|_, seat| {
+                    seat.tick();
+                    let over = seat.usage.is_over(host.patience);
+                    if over {
+                        seat.let_go();
+                    }
+                    !over
+                }),
                 incoming = endpoint.accept() => {
                     let Some(incoming) = incoming else {
                         return Err(Error::Local("the network endpoint stopped".into()));
@@ -521,7 +604,7 @@ impl Host {
                         let guest = timeout(HELLO_TIME, hello).await.ok().flatten().flatten();
                         drop(chance);
                         if let Some(guest) = guest {
-                            host.serve(&guest.conn, &cut).await;
+                            host.serve(&guest, &cut).await;
                         }
                     });
                 }
@@ -581,15 +664,21 @@ impl Host {
             } else if !shown.open {
                 return Err(Some(bye::NOT_NOW));
             } else if guests.len() >= self.options.max_guests {
+                let idlest = guests.iter().max_by_key(|(_, seat)| seat.usage.idle);
+                let idle = idlest.filter(|(_, seat)| seat.usage.makes_room(self.patience)).map(|(id, _)| *id);
                 let quietest = guests.iter().map(|(id, seat)| (seat.quiet(), *id)).max();
                 let (quiet, id) = quietest.ok_or(Some(bye::FULL))?;
-                match Full::judge(quiet, came.elapsed()) {
-                    Full::Really => return Err(Some(bye::FULL)),
-                    Full::Wait => return Err(None),
-                    Full::MakeRoom => {
-                        if let Some(seat) = guests.remove(&id) {
-                            tracing::info!("guest {} has been lost", PeerId(seat.conn.remote_id()));
-                            seat.conn.close(VarInt::from_u32(bye::CLOSED), b"");
+                if let Some(seat) = idle.and_then(|id| guests.remove(&id)) {
+                    seat.let_go();
+                } else {
+                    match Full::judge(quiet, came.elapsed()) {
+                        Full::Really => return Err(Some(bye::FULL)),
+                        Full::Wait => return Err(None),
+                        Full::MakeRoom => {
+                            if let Some(seat) = guests.remove(&id) {
+                                tracing::info!("guest {} has been lost", PeerId(seat.conn.remote_id()));
+                                seat.conn.close(VarInt::from_u32(bye::CLOSED), b"");
+                            }
                         }
                     }
                 }
@@ -617,7 +706,8 @@ impl Host {
     }
 
     /// Connects a guest's streams to the game server until the guest is gone.
-    async fn serve(self: &Arc<Self>, conn: &Connection, cut: &CancellationToken) {
+    async fn serve(self: &Arc<Self>, guest: &Listed, cut: &CancellationToken) {
+        let conn = &guest.conn;
         let mut tunnels = JoinSet::new();
         let mut paid_until = Instant::now();
         loop {
@@ -638,8 +728,8 @@ impl Host {
             if let Some(wait) = paid_until.checked_duration_since(now + PACE * BURST) {
                 sleep(wait).await;
             }
-            let (host, conn) = (self.clone(), conn.clone());
-            tunnels.spawn(async move { host.tunnel(conn, send, recv).await });
+            let (host, conn, state) = (self.clone(), conn.clone(), guest.state.clone());
+            tunnels.spawn(async move { host.tunnel(conn, state, send, recv).await });
         }
         // Streams still deliver what they have when the guest has left. Not if we are the one to leave.
         let _ =
@@ -647,11 +737,13 @@ impl Host {
                 .await;
     }
 
-    async fn tunnel(&self, conn: Connection, mut send: SendStream, mut recv: RecvStream) {
+    async fn tunnel(&self, conn: Connection, state: Arc<State>, mut send: SendStream, mut recv: RecvStream) {
         // Sent by the guest only to announce the stream.
         if recv.read_exact(&mut [0]).await.is_err() {
             return;
         }
+        // From here on the game server has its own say about who may stay.
+        let _in_use = InUse::new(state, &conn);
         let attempt = async {
             let near = self.target.ip().is_loopback();
             let (socket, source) = match self.target {
@@ -780,6 +872,30 @@ mod tests {
         // It is decided before the newcomer's time is up.
         let longest = TICK * (GONE - DOUBTFUL).max(LAST_CHANCE.as_secs() as u32);
         assert!(longest + wait(3) < HELLO_TIME);
+    }
+
+    #[test]
+    fn who_does_not_play_has_to_go() {
+        let patience = Patience::default();
+        let after = |ticks: u32, usage: &mut Usage| (0..ticks).for_each(|_| usage.tick());
+        let mut new = Usage::default();
+        after(59, &mut new);
+        assert!(!new.makes_room(patience));
+        after(240, &mut new);
+        assert!(new.makes_room(patience) && !new.is_over(patience), "299 seconds");
+        // Slow, but there.
+        new.begin();
+        assert!(!new.makes_room(patience));
+        new.begin();
+        new.end();
+        after(100_000, &mut new);
+        assert!(!new.makes_room(patience) && !new.is_over(patience), "one is open");
+        new.end();
+        after(100_000, &mut new);
+        assert!(new.makes_room(patience) && !new.is_over(patience), "a long break, if nobody minds");
+        let mut never = Usage::default();
+        after(300, &mut never);
+        assert!(never.is_over(patience));
     }
 
     #[test]
