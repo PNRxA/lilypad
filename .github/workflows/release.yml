@@ -1,18 +1,29 @@
-# Publishing a release on GitHub builds everything, attaches it to that release and pushes the container image.
-# "Run workflow" is a trial: the same builds, as artifacts of the run, and nothing is published.
-# The tag has to be vX.Y.Z with the version in Cargo.toml.
+# Two ways to release the version in Cargo.toml:
+# - "Run workflow" with "publish": builds everything, pushes the container image, and makes the tag and the release
+#   vX.Y.Z. All in this run, as GitHub starts no workflows for a release that a workflow made.
+# - Publishing a release on GitHub, with that tag: builds everything, attaches it to that release and pushes the image.
+# If something fails on the way, "Re-run failed jobs". "Re-run all jobs" would refuse a tag that is there by then.
+#
+# "Run workflow" without "publish" is a trial: the same builds, as artifacts of the run, and nothing is published.
 name: Release
 
 on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish this version as a release, if everything succeeds
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  # One publishing run at a time, however it was started. One more waits; yet another would take its place.
+  # Trials have a group of their own, so they never replace one that waits.
+  group: release-${{ (github.event_name == 'release' || inputs.publish) && 'publish' || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -30,20 +41,44 @@ jobs:
     timeout-minutes: 5
     outputs:
       version: ${{ steps.plan.outputs.version }}
+      publish: ${{ steps.plan.outputs.publish }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - id: plan
+      - name: See what to publish, and whether that is possible
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          PRERELEASE: ${{ github.event.release.prerelease || false }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
+          fail() { echo "::error::$1"; exit 1; }
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-          if [ "$GITHUB_EVENT_NAME" = release ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::the tag is $GITHUB_REF_NAME, but Cargo.toml says $version"
-            exit 1
+          export TAG="v$version"
+          publish=false
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            [[ "$GITHUB_REF_NAME" == "$TAG" ]] || fail "The tag is $GITHUB_REF_NAME, but Cargo.toml says $version."
+            publish=true
+          elif [[ "$INPUT_PUBLISH" == true ]]; then
+            [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]] || fail "Releases are made from $DEFAULT_BRANCH, not from $GITHUB_REF."
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Only versions like 1.2.3 can be released this way, not '$version'. Publish a prerelease on GitHub by hand."
+            # Lists, because they are empty if there is nothing: any error is a real one.
+            # GitHub leaves drafts out for a token that cannot write. The publish job looks again and sees them.
+            found=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.tag_name == env.TAG) | .id') ||
+              fail "Could not look up the releases."
+            [[ -z "$found" ]] || fail "There is a release $TAG already. Raise the version in Cargo.toml."
+            found=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[] | select(.ref == "refs/tags/" + env.TAG) | .ref') ||
+              fail "Could not look up the tags."
+            [[ -z "$found" ]] || fail "There is a tag $TAG already. Raise the version in Cargo.toml."
+            publish=true
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "version=$version" "publish=$publish" "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
 
   test:
+    needs: plan
     uses: ./.github/workflows/ci.yml
 
   build:
@@ -130,7 +165,7 @@ jobs:
           for _ in $(seq 20); do docker exec try /lilypad-server health && exit; sleep 1; done
           docker logs try
           exit 1
-      - if: github.event_name == 'release'
+      - if: needs.plan.outputs.publish == 'true'
         env:
           TOKEN: ${{ github.token }}
         run: |
@@ -140,7 +175,7 @@ jobs:
   publish:
     # Everything or nothing.
     needs: [plan, test, build, image]
-    if: github.event_name == 'release'
+    if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -148,22 +183,48 @@ jobs:
       packages: write
     env:
       VERSION: ${{ needs.plan.outputs.version }}
+      TAG: v${{ needs.plan.outputs.version }}
       TOKEN: ${{ github.token }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      PRERELEASE: ${{ github.event.release.prerelease }}
+      PRERELEASE: ${{ needs.plan.outputs.prerelease }}
     steps:
       - uses: actions/download-artifact@v8
         with:
           pattern: lilypad-*
           path: dist
           merge-multiple: true
-      - run: |
-          cd dist
-          sha256sum lilypad-* | tee SHA256SUMS
-          gh release upload "$GITHUB_REF_NAME" lilypad-* SHA256SUMS --clobber
-      - run: |
+      - run: cd dist && sha256sum lilypad-* | tee SHA256SUMS
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        run: cd dist && gh release upload "$TAG" lilypad-* SHA256SUMS --clobber
+      - name: See again whether the release is possible
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          # Here drafts can be seen. A draft that an earlier attempt of this run left behind goes away.
+          fail() { echo "::error::$1"; exit 1; }
+          found=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select(.tag_name == env.TAG)
+            | "\(.id) \(.draft and .target_commitish == env.GITHUB_SHA and .author.login == "github-actions[bot]")"') ||
+            fail "Could not look up the releases."
+          while read -r id ours; do
+            [[ -n "$id" ]] || continue
+            [[ "$ours" == true ]] || fail "There is a release or draft $TAG already. Delete the draft, or raise the version in Cargo.toml."
+            gh api --method DELETE "repos/$GH_REPO/releases/$id"
+          done <<< "$found"
+          found=$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[]
+            | select(.ref == "refs/tags/" + env.TAG and .object.sha != env.GITHUB_SHA) | .ref') ||
+            fail "Could not look up the tags."
+          [[ -z "$found" ]] || fail "There is a tag $TAG already, at another commit. Raise the version in Cargo.toml."
+      - name: Push the image
+        run: |
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           tags=(-t "$IMAGE:$VERSION")
           if [ "$PRERELEASE" != true ]; then tags+=(-t "$IMAGE:latest"); fi
           docker buildx imagetools create "${tags[@]}" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
+      # Last, so that a failure before it can be repeated.
+      - name: Make the release
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          # A draft until all files are uploaded, so nobody sees a release without them.
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes --latest \
+            dist/lilypad-* dist/SHA256SUMS

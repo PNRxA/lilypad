@@ -114,5 +114,18 @@ cargo test --workspace
 cargo build --workspace && sudo scripts/nat-test.sh   # Linux: real NATs in network namespaces
 ```
 
-A release: set `version` in `Cargo.toml`, commit, and publish a release with the tag `vX.Y.Z` on GitHub. The
-workflow attaches the programs with `SHA256SUMS`, and pushes `ghcr.io/pnrxa/lilypad-server`.
+A release:
+
+1. Set `version` in `Cargo.toml`, run `cargo check` to have it in `Cargo.lock` too, and push.
+2. On GitHub, open *Actions*, *Release*, *Run workflow*, and tick *publish*. Or run
+   `gh workflow run release.yml -f publish=true`.
+
+The workflow builds and tests everything. If all of that succeeds, it pushes `ghcr.io/pnrxa/lilypad-server` and makes
+the tag and the release `vX.Y.Z`, with the programs and `SHA256SUMS`. Without *publish* it is a trial, and nothing is
+published.
+
+Publishing a release on GitHub by hand, with the tag `vX.Y.Z`, still works: the workflow then attaches the programs to
+it and pushes the image. Prereleases can only be made that way.
+
+If something fails on the way, choose *Re-run failed jobs*. If `main` got a change to a workflow file in the meantime,
+GitHub may refuse to make the release; then start the workflow anew.
