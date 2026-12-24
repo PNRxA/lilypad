@@ -2,7 +2,7 @@ use crate::{
     Error, HostId, Peer, PeerId, PeerTable,
     net::Directory,
     tunnel::pump,
-    wire::{Code, HEARTBEAT, Registered},
+    wire::{Code, HEARTBEAT, Registered, alpn},
 };
 use iroh::{
     Endpoint, EndpointId, SecretKey, Watcher,
@@ -82,7 +82,9 @@ pub(crate) mod bye {
 pub struct HostOptions {
     /// Guests at a time; more are told that the game is full.
     pub max_guests: usize,
-    /// Never connect directly, so guests do not see this computer's address. Slower.
+    /// Nobody in this session sees anybody's address, the guests' included: all connections go through the server.
+    /// Slower. Needs a lilypad server and guests from 0.1.5 on: with an older server the status is `Retrying` with
+    /// [`Error::ServerCannotHide`], and older guests are told to update.
     pub relay_only: bool,
     /// Keeps the host's key in this file (created if missing), and with it the code. For dedicated servers.
     /// One file per world, not per computer: of two that run with the same key, guests reach only one. Whoever has
@@ -501,7 +503,9 @@ impl Host {
             }
         };
 
-        let endpoint = self.directory.endpoint(key.clone(), &first.relay, self.options.relay_only).await?;
+        let relay_only = self.options.relay_only;
+        let endpoint =
+            self.directory.endpoint(key.clone(), &first.relay, relay_only, alpn(relay_only)).await?;
         let mut relay = endpoint.home_relay_status();
         let connected = |relay: &[iroh::endpoint::RelayStatus]| relay.iter().any(|r| r.is_connected());
         let mut linked = connected(&relay.get());
@@ -630,13 +634,12 @@ impl Host {
     async fn register(&self, key: &SecretKey, state: &State) -> Answer {
         let round = state.round();
         let keep = self.options.identity.is_some();
-        let answer = self.directory.register(key, &self.game, &self.version, keep, round).await;
+        let relay_only = self.options.relay_only;
+        let answer = self.directory.register(key, &self.game, &self.version, keep, round, relay_only).await;
         if let Ok(r) = &answer {
             state.shown.send_modify(|s| s.renews = Some(r.renews));
         }
-        // Only a server that has been replaced by an older one refuses this.
-        let refused = |e| if round > 0 && matches!(e, Error::Local(_)) { Error::ServerTooOld } else { e };
-        (round, answer.map_err(refused))
+        (round, answer.map_err(|e| refused(e, round, relay_only)))
     }
 
     /// Checks a new guest and answers. If they may stay, they are on the list then.
@@ -787,6 +790,16 @@ impl Drop for Forget<'_> {
     }
 }
 
+/// Older servers take what they do not know for a wrong signature.
+fn refused(e: Error, round: u64, relay_only: bool) -> Error {
+    match e {
+        Error::Local(_) if relay_only => Error::ServerCannotHide,
+        // It knew that before, so it has been replaced by an older one.
+        Error::Local(_) if round > 0 => Error::ServerTooOld,
+        e => e,
+    }
+}
+
 pub(crate) async fn close(endpoint: &Endpoint) {
     let _ = timeout(Duration::from_secs(1), endpoint.close()).await;
 }
@@ -859,6 +872,16 @@ mod tests {
         task.abort();
         assert!(task.await.is_err());
         assert!(matches!(state.shown.borrow().status, HostStatus::Failed(_)));
+    }
+
+    #[test]
+    fn old_servers_are_named_as_the_reason() {
+        let local = || Error::Local("refused".into());
+        assert_eq!(refused(local(), 0, true), Error::ServerCannotHide);
+        assert_eq!(refused(local(), 1, true), Error::ServerCannotHide);
+        assert_eq!(refused(local(), 1, false), Error::ServerTooOld);
+        assert_eq!(refused(local(), 0, false), local());
+        assert_eq!(refused(Error::ServerFull, 1, true), Error::ServerFull);
     }
 
     #[test]

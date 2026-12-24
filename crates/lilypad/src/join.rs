@@ -4,7 +4,7 @@ use crate::{
     net::Directory,
     peers::route,
     tunnel::pump,
-    wire::{Code, Join},
+    wire::{Code, Join, alpn},
 };
 use iroh::{
     Endpoint, EndpointAddr, SecretKey,
@@ -23,7 +23,8 @@ const CONNECT_TIME: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct JoinOptions {
-    /// Never connect directly, so the host does not see this computer's address. Slower.
+    /// Never connect directly, so the host does not see this computer's address. Slower. If the host is relay only,
+    /// this side is in any case; see [`Joining::relay_only`].
     pub relay_only: bool,
 }
 
@@ -52,6 +53,7 @@ enum State {
 pub struct Joining {
     state: watch::Receiver<State>,
     host: Arc<OnceLock<HostId>>,
+    relay_only: Arc<OnceLock<bool>>,
     stop: CancellationToken,
     _running: Arc<crate::Inner>,
 }
@@ -75,6 +77,14 @@ impl Joining {
     /// has ended. Compare or sign it to be sure that nobody sits in between; see [`HostId`].
     pub fn host_id(&self) -> Option<HostId> {
         self.host.get().copied()
+    }
+
+    /// Has the host hidden everyone's address, with [`crate::HostOptions::relay_only`]? Then this side is relay only
+    /// as well, whatever its own options say. `None` until the lilypad server has answered; still there when this has
+    /// ended. It says nothing about this side's own option, and hosts before 0.1.5 hide only themselves: that is
+    /// `Some(false)`.
+    pub fn relay_only(&self) -> Option<bool> {
+        self.relay_only.get().copied()
     }
 
     /// `ws://127.0.0.1:<port>/`, once connected.
@@ -149,23 +159,31 @@ impl Guest {
         let stop = running.stop.child_token();
         let token = stop.clone();
         let host = Arc::new(OnceLock::new());
-        let proven = host.clone();
+        let relay_only = Arc::new(OnceLock::new());
+        let (proven, hidden) = (host.clone(), relay_only.clone());
         running.spawn(async move {
             let tell = Tell(tell);
-            let end = self.run(&tell.0, &proven, token).await;
+            let end = self.run(&tell.0, &proven, &hidden, token).await;
             tell.0.send_replace(State::Ended(end));
         });
-        Joining { state, host, stop, _running: running }
+        Joining { state, host, relay_only, stop, _running: running }
     }
 
     async fn run(
         self,
         tell: &watch::Sender<State>,
         proven: &OnceLock<HostId>,
+        hidden: &OnceLock<bool>,
         stop: CancellationToken,
     ) -> Error {
         let key = SecretKey::generate();
-        let request = Join { guest: key.public(), game: self.game, version: self.version, code: self.code };
+        let request = Join {
+            guest: key.public(),
+            game: self.game,
+            version: self.version,
+            code: self.code,
+            obeys_relay_only: true,
+        };
         let found = tokio::select! {
             _ = stop.cancelled() => return Error::shut_down(),
             found = self.directory.join(&request) => match found {
@@ -173,7 +191,11 @@ impl Guest {
                 Err(e) => return e,
             },
         };
-        let endpoint = match self.directory.endpoint(key, &found.relay, self.options.relay_only).await {
+        let _ = hidden.set(found.relay_only);
+        // From here on, or never: an endpoint tells the other side its addresses as soon as they are connected.
+        let relay_only = self.options.relay_only || found.relay_only;
+        let alpn = alpn(found.relay_only);
+        let endpoint = match self.directory.endpoint(key, &found.relay, relay_only, alpn).await {
             Ok(endpoint) => endpoint,
             Err(e) => return e,
         };
@@ -181,7 +203,7 @@ impl Guest {
             let relay = self.directory.relay(&found.relay)?;
             let host = EndpointAddr::new(found.host).with_relay_url(relay.url.clone());
             let hello = Hello { code: request.code, game: request.game, version: request.version };
-            let conn = timeout(CONNECT_TIME, knock(&endpoint, host, &hello));
+            let conn = timeout(CONNECT_TIME, knock(&endpoint, host, alpn, &hello));
             let conn = conn.await.map_err(|_| Error::TimedOut)??;
             let local = |e: std::io::Error| Error::Local(e.to_string());
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.map_err(local)?;
@@ -201,8 +223,13 @@ impl Guest {
 }
 
 /// Connects and introduces itself. The connection is to the owner of the host's key or to nobody.
-async fn knock(endpoint: &Endpoint, host: EndpointAddr, hello: &Hello) -> Result<Connection, Error> {
-    let conn = endpoint.connect(host, crate::wire::ALPN).await.map_err(|e| {
+async fn knock(
+    endpoint: &Endpoint,
+    host: EndpointAddr,
+    alpn: &[u8],
+    hello: &Hello,
+) -> Result<Connection, Error> {
+    let conn = endpoint.connect(host, alpn).await.map_err(|e| {
         tracing::debug!("connect: {e:?}");
         Error::TimedOut
     })?;

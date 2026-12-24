@@ -37,6 +37,9 @@ pub enum Error {
     CodeIsPermanent,
     /// No new code: the lilypad server is older than 0.1.1.
     ServerTooOld,
+    /// The lilypad server is older than 0.1.5 and cannot tell guests that the host is relay only, so it is not told of
+    /// this one. Without `relay_only` hosting works.
+    ServerCannotHide,
     /// Something on this computer: a port, a file. The text is technical.
     Local(String),
 }
@@ -81,6 +84,9 @@ impl fmt::Display for Error {
             Error::TimedOut => "The host could not be reached. Try again in a moment.",
             Error::CodeIsPermanent => "This server always keeps its code.",
             Error::ServerTooOld => "The online server is too old to give out a new code.",
+            Error::ServerCannotHide => {
+                "The online server needs an update before it can hide everyone's IP address, so nobody can join yet."
+            }
             Error::Local(why) => return write!(f, "Something went wrong on this computer: {why}"),
         })
     }

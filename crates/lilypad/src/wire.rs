@@ -19,6 +19,13 @@ pub const FORGET: Duration = Duration::from_secs(70);
 
 /// The game protocol between host and guest.
 pub const ALPN: &[u8] = b"lilypad/1";
+/// The same if the host is relay only, for guests who are, too. Whoever does not know that they have to be cannot
+/// connect at all, whatever the server told them, and so does not give away their addresses.
+pub const ALPN_RELAY_ONLY: &[u8] = b"lilypad/1 relay only";
+
+pub fn alpn(relay_only: bool) -> &'static [u8] {
+    if relay_only { ALPN_RELAY_ONLY } else { ALPN }
+}
 
 /// Address of a lilypad server: `host[:port][/pin]`.
 ///
@@ -170,9 +177,17 @@ pub struct Register {
     /// together with `keep`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub round: u64,
+    /// Nobody in this session may see anybody's address: guests have to be relay only as well. Since 0.1.5. Older
+    /// servers take the signature for a wrong one and refuse, so the host cannot go online there by mistake.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub relay_only: bool,
     /// The server's clock, in seconds. Hosts learn it from [`Refusal::Clock`].
     pub time: u64,
     pub sig: String,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -193,6 +208,9 @@ pub struct Join {
     pub game: String,
     pub version: String,
     pub code: Code,
+    /// This guest obeys [`Found::relay_only`]. Those before 0.1.5 do not say so, and do not get to such hosts.
+    #[serde(default)]
+    pub obeys_relay_only: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -208,6 +226,9 @@ pub struct Registered {
 pub struct Found {
     pub host: EndpointId,
     pub relay: Admission,
+    /// See [`Register::relay_only`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub relay_only: bool,
 }
 
 /// What it takes to use the relay.
@@ -220,6 +241,10 @@ pub struct Admission {
     /// The key it uses there.
     pub udp_key: EndpointId,
 }
+
+/// What guests from before 0.1.5 get as the version of a host that is relay only. They show it to the player as
+/// "Your friend's game has a different version (...). Both of you need the same one."
+pub const NEWER: &str = "newer, please update yours";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "error", rename_all = "snake_case")]
@@ -241,18 +266,27 @@ pub enum Refusal {
 impl Register {
     pub fn new(key: &SecretKey, game: &str, version: &str, keep: bool, round: u64, time: u64) -> Self {
         let (host, game, version) = (key.public(), game.to_string(), version.to_string());
-        let mut register = Register { host, game, version, keep, round, time, sig: String::new() };
-        register.sig = sign(key, &register.message());
-        register
+        let register =
+            Register { host, game, version, keep, round, relay_only: false, time, sig: String::new() };
+        register.signed(key)
+    }
+    pub fn relay_only(mut self, key: &SecretKey, relay_only: bool) -> Self {
+        self.relay_only = relay_only;
+        self.signed(key)
+    }
+    fn signed(mut self, key: &SecretKey) -> Self {
+        self.sig = sign(key, &self.message());
+        self
     }
     pub fn is_genuine(&self) -> bool {
         verify(&self.host, &self.message(), &self.sig)
     }
-    /// Without a round it is the same as in 0.1.0.
+    /// Without a round and `relay_only` it is the same as in 0.1.0.
     fn message(&self) -> String {
-        let Register { host, game, version, keep, round, time, .. } = self;
+        let Register { host, game, version, keep, round, relay_only, time, .. } = self;
         let round = if *round == 0 { String::new() } else { format!("\n{round}") };
-        format!("lilypad/1 register\n{host}\n{game}\n{version}\n{keep}\n{time}{round}")
+        let relay_only = if *relay_only { "\nrelay only" } else { "" };
+        format!("lilypad/1 register\n{host}\n{game}\n{version}\n{keep}\n{time}{round}{relay_only}")
     }
 }
 
@@ -330,12 +364,25 @@ mod tests {
         let old = format!("lilypad/1 register\n{}\na\n1\ntrue\n5", key.public());
         assert_eq!(r.sig, sign(&key, &old));
         let text = serde_json::to_string(&r).unwrap();
-        assert!(!text.contains("round"));
+        assert!(!text.contains("round") && !text.contains("relay_only"));
         assert!(serde_json::from_str::<Register>(&text).unwrap().is_genuine());
         let relay = Admission { token: "t".into(), udp_port: 1, udp_key: key.public() };
         let relay = serde_json::to_value(relay).unwrap();
         let answer = serde_json::json!({"code": "0000-0000", "relay": relay});
         assert!(!serde_json::from_value::<Registered>(answer).unwrap().renews);
+        let answer = serde_json::json!({"host": key.public(), "relay": relay});
+        let found: Found = serde_json::from_value(answer.clone()).unwrap();
+        assert!(!found.relay_only);
+        assert_eq!(serde_json::to_value(found).unwrap(), answer);
+        let ask =
+            serde_json::json!({"guest": key.public(), "game": "a", "version": "1", "code": "0000-0000"});
+        assert!(!serde_json::from_value::<Join>(ask).unwrap().obeys_relay_only);
+
+        // Servers before 0.1.5 do not see the new part, and must not accept the rest.
+        let r = Register::new(&key, "a", "1", true, 0, 5).relay_only(&key, true);
+        assert!(r.is_genuine());
+        assert!(!verify(&key.public(), &old, &r.sig));
+        assert_eq!(shorten(NEWER), NEWER);
     }
 
     #[test]
@@ -356,6 +403,10 @@ mod tests {
         r = Register::new(&key, "tumblefire", "14", false, 3, 5);
         assert!(r.is_genuine());
         r.round = 0;
+        assert!(!r.is_genuine());
+        r = Register::new(&key, "tumblefire", "14", false, 3, 5).relay_only(&key, true);
+        assert!(r.is_genuine());
+        r.relay_only = false;
         assert!(!r.is_genuine());
         let mut c = Close::new(&key, 5);
         assert!(c.is_genuine());

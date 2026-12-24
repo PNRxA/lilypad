@@ -29,7 +29,7 @@ struct Options {
     /// Host and guests need the same. Again what the game uses
     #[arg(long, env = "LILYPAD_VERSION", default_value = "1", global = true)]
     game_version: String,
-    /// Never connect directly: hides addresses, costs speed
+    /// Never connect directly: hides addresses, costs speed. For a host this covers all guests as well
     #[arg(long, global = true)]
     relay_only: bool,
     /// Do not ask the router for a port (UPnP, NAT-PMP, PCP)
@@ -132,6 +132,9 @@ async fn host(lily: &Lilypad, target: SocketAddr, options: HostOptions) -> Resul
 async fn join(lily: &Lilypad, code: &str, relay_only: bool) -> Result<()> {
     let joining = lily.join(code, JoinOptions { relay_only })?;
     let addr = joining.connected().await?;
+    if joining.relay_only() == Some(true) {
+        println!("this host hides everyone's IP address");
+    }
     println!("connect to {addr} (ws://{addr}/)");
     let mut before = None;
     loop {

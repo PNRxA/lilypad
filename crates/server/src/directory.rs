@@ -73,6 +73,8 @@ struct Host {
     game: String,
     version: String,
     round: u64,
+    /// Told by the host with every registration, so it is known again when the host is.
+    relay_only: bool,
     ip: IpAddr,
     seen: Instant,
 }
@@ -198,6 +200,7 @@ impl Directory {
         if let Some((&code, h)) = known {
             if h.round == r.round {
                 (h.version, h.ip, h.seen) = (r.version, ip, Instant::now());
+                h.relay_only = r.relay_only;
                 if r.keep {
                     self.keep(code, r.host);
                 }
@@ -227,7 +230,8 @@ impl Directory {
             }
             tracing::info!(game = r.game, hosts = hosts.len() + 1, "host {} is online", r.host.fmt_short());
             let (id, game, version, round) = (r.host, r.game, r.version, r.round);
-            hosts.insert(code, Host { id, game, version, round, ip, seen: Instant::now() });
+            let (relay_only, seen) = (r.relay_only, Instant::now());
+            hosts.insert(code, Host { id, game, version, round, relay_only, ip, seen });
             if r.keep {
                 self.keep(code, r.host);
             }
@@ -258,7 +262,9 @@ impl Directory {
             Some(h) if h.seen.elapsed() >= FORGET => Err(Refusal::NotFound),
             Some(h) if h.game != j.game => Err(Refusal::WrongGame),
             Some(h) if h.version != j.version => Err(Refusal::Version { host: h.version.clone() }),
-            Some(h) => Ok(h.id),
+            // They would show their address to the host.
+            Some(h) if h.relay_only && !j.obeys_relay_only => Err(Refusal::Version { host: NEWER.into() }),
+            Some(h) => Ok((h.id, h.relay_only)),
             None => Err(Refusal::NotFound),
         };
         if found.is_err() {
@@ -266,7 +272,7 @@ impl Directory {
             self.all_misses.take(EVERYONE);
             self.network_misses.take(network(ip));
         }
-        found.map(|host| Found { host, relay: self.admit(j.guest) })
+        found.map(|(host, relay_only)| Found { host, relay: self.admit(j.guest), relay_only })
     }
 
     fn mac(&self, id: &EndpointId, until: u64) -> blake3::Hash {
@@ -319,7 +325,7 @@ mod tests {
     }
     fn join(code: Code, game: &str, version: &str) -> Join {
         let guest = SecretKey::from_bytes(&[9; 32]).public();
-        Join { guest, code, game: game.into(), version: version.into() }
+        Join { guest, code, game: game.into(), version: version.into(), obeys_relay_only: false }
     }
 
     #[test]
@@ -362,7 +368,7 @@ mod tests {
         // Live: the holder stays, even if its code is not held for later.
         let host = |id| {
             let seen = Instant::now();
-            Host { id, game: "a".into(), version: "1".into(), round: 0, ip: ip(1), seen }
+            Host { id, game: "a".into(), version: "1".into(), round: 0, relay_only: false, ip: ip(1), seen }
         };
         lock(&d.hosts).insert(contested, host(first.public()));
         let other = register(&d, &second, true);
@@ -410,6 +416,28 @@ mod tests {
 
         let both = Register::new(&host, "a", "1", true, 1, unix_time());
         assert!(matches!(again.register(both, ip(1)), Err(Refusal::Invalid)));
+    }
+
+    #[test]
+    fn relay_only_hosts_are_for_guests_who_obey() {
+        let host = SecretKey::generate();
+        let register = |d: &Directory, relay_only| {
+            let r = Register::new(&host, "a", "1", true, 0, unix_time()).relay_only(&host, relay_only);
+            d.register(r, ip(1)).ok().unwrap().code
+        };
+        let ask = |d: &Directory, code, version, obeys_relay_only| {
+            d.join(Join { obeys_relay_only, ..join(code, "a", version) }, ip(2)).map(|f| f.relay_only)
+        };
+        let d = directory(Limits::default());
+        let code = register(&d, false);
+        assert!(matches!((ask(&d, code, "1", false), ask(&d, code, "1", true)), (Ok(false), Ok(false))));
+        for d in [d, directory(Limits::default())] {
+            // Known already or not, it counts from the answer on.
+            assert_eq!(register(&d, true), code);
+            assert!(matches!(ask(&d, code, "1", true), Ok(true)));
+            assert!(matches!(ask(&d, code, "1", false), Err(Refusal::Version { host }) if host == NEWER));
+            assert!(matches!(ask(&d, code, "2", false), Err(Refusal::Version { host }) if host == "1"));
+        }
     }
 
     #[test]

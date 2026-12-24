@@ -7,7 +7,9 @@ use iroh::{
 use iroh_relay::{RelayQuicConfig, tls::CaTlsConfig};
 use lilypad::{
     Code, Config, Error, HostOptions, HostStatus, Hosting, JoinOptions, JoinStatus, Joining, Lilypad, Route,
-    wire::{ALPN, Found, JOIN, Join},
+    wire::{
+        ALPN, ALPN_RELAY_ONLY, Found, JOIN, Join, NEWER, REGISTER, Refusal, Register, Registered, unix_time,
+    },
 };
 use lilypad_server::{Limits, Rate, Server};
 use std::{
@@ -479,30 +481,48 @@ fn trusting() -> CaTlsConfig {
     CaTlsConfig::custom_server_cert_verifier(Arc::new(|_| Ok(Arc::new(Anyone))))
 }
 
-/// Knows the code and speaks the protocol, but does not have to be polite about it.
-async fn raw_guest(server: &Server, code: Code, transport: QuicTransportConfig) -> (Endpoint, EndpointAddr) {
-    let (key, addr) = (SecretKey::generate(), server.local_addr());
-    let ask = Join { guest: key.public(), game: "a".into(), version: "1".into(), code };
-    let ask = serde_json::to_string(&ask).unwrap();
+async fn post(server: &Server, path: &str, body: &impl serde::Serialize) -> String {
+    let body = serde_json::to_string(body).unwrap();
     let tls = trusting().client_config(iroh_relay::tls::default_provider()).unwrap();
-    let tcp = TcpStream::connect(addr).await.unwrap();
+    let tcp = TcpStream::connect(server.local_addr()).await.unwrap();
     let name = "lilypad.invalid".try_into().unwrap();
     let mut tls = tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(name, tcp).await.unwrap();
-    let request = format!("POST {JOIN} HTTP/1.0\r\nContent-Length: {}\r\n\r\n{ask}", ask.len());
+    let request = format!("POST {path} HTTP/1.0\r\nContent-Length: {}\r\n\r\n{body}", body.len());
     tls.write_all(request.as_bytes()).await.unwrap();
     let mut answer = String::new();
     let _ = tls.read_to_string(&mut answer).await;
-    let found: Found = serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap();
-    let url: RelayUrl = format!("https://{addr}").parse().unwrap();
-    let relay = RelayConfig::new(url.clone(), None).with_auth_token(&found.relay.token);
+    answer.split_once("\r\n\r\n").unwrap().1.into()
+}
+
+/// One that connects directly if it can.
+async fn raw_endpoint(
+    server: &Server,
+    key: SecretKey,
+    token: &str,
+    transport: QuicTransportConfig,
+    alpn: &[u8],
+) -> (Endpoint, RelayUrl) {
+    let url: RelayUrl = format!("https://{}", server.local_addr()).parse().unwrap();
+    let relay = RelayConfig::new(url.clone(), None).with_auth_token(token);
     let endpoint = Endpoint::builder(presets::Minimal)
         .secret_key(key)
+        .alpns(vec![alpn.to_vec()])
         .relay_mode(RelayMode::Custom(RelayMap::from_iter([relay])))
         .ca_tls_config(trusting())
         .transport_config(transport)
         .bind()
         .await
         .unwrap();
+    (endpoint, url)
+}
+
+/// Knows the code and speaks the protocol, but does not have to be polite about it.
+async fn raw_guest(server: &Server, code: Code, transport: QuicTransportConfig) -> (Endpoint, EndpointAddr) {
+    let key = SecretKey::generate();
+    let (guest, obeys_relay_only) = (key.public(), true);
+    let ask = Join { guest, game: "a".into(), version: "1".into(), code, obeys_relay_only };
+    let found: Found = serde_json::from_str(&post(server, JOIN, &ask).await).unwrap();
+    let (endpoint, url) = raw_endpoint(server, key, &found.relay.token, transport, ALPN).await;
     let host = EndpointAddr::new(found.host).with_relay_url(url);
     (endpoint, host)
 }
@@ -511,6 +531,83 @@ async fn stranger(server: &Server, code: Code, transport: QuicTransportConfig) -
     let (endpoint, host) = raw_guest(server, code, transport).await;
     let connection = timeout(Duration::from_secs(20), endpoint.connect(host, ALPN)).await.unwrap().unwrap();
     (endpoint, connection)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_only_hosts_hide_everyone() {
+    let server = serve(|_| {}).await;
+    let (target, _) = echo().await;
+    let (home, away) = (game(&server, "a", "1"), game(&server, "a", "1"));
+    let hosting = home.host(target, HostOptions { relay_only: true, ..Default::default() });
+    let code = online(&hosting).await;
+    let (joining, addr) = joined(&away, code).await;
+    assert_eq!(joining.relay_only(), Some(true));
+
+    // Somebody else gets a direct connection meanwhile.
+    let plain = home.host(target, HostOptions::default());
+    let (direct, _) = joined(&away, online(&plain).await).await;
+    assert_eq!(direct.relay_only(), Some(false));
+    until("a direct route", || matches!(direct.status(), JoinStatus::Connected { route: Route::Direct, .. }))
+        .await;
+    round_trip(addr, b"around").await;
+    assert!(matches!(joining.status(), JoinStatus::Connected { route: Route::Relayed, .. }));
+    assert_eq!(hosting.peers()[0].route, Route::Relayed);
+
+    // Guests from before 0.1.5, who would show their address.
+    let ask = serde_json::json!({
+        "guest": SecretKey::generate().public(), "game": "a", "version": "1", "code": code
+    });
+    let answer: Refusal = serde_json::from_str(&post(&server, JOIN, &ask).await).unwrap();
+    assert!(matches!(answer, Refusal::Version { host } if host == NEWER));
+
+    // Even if the server sends them here, they do not get as far as telling it.
+    let (endpoint, host) = raw_guest(&server, code, QuicTransportConfig::default()).await;
+    let connection = timeout(Duration::from_secs(20), endpoint.connect(host, ALPN)).await.unwrap();
+    assert!(connection.is_err());
+
+    drop(hosting);
+    timeout(Duration::from_secs(20), joining.ended()).await.unwrap();
+    assert_eq!(joining.relay_only(), Some(true), "still known");
+}
+
+/// The other side may be curious: what do guests tell a host who wants to connect directly?
+#[tokio::test(flavor = "multi_thread")]
+async fn guests_of_relay_only_hosts_have_no_addresses_to_give() {
+    let server = serve(|_| {}).await;
+    let lily = game(&server, "a", "1");
+    for (relay_only, alpn) in [(false, ALPN), (true, ALPN_RELAY_ONLY)] {
+        let key = SecretKey::generate();
+        let register = Register::new(&key, "a", "1", false, 0, unix_time()).relay_only(&key, relay_only);
+        let r: Registered = serde_json::from_str(&post(&server, REGISTER, &register).await).unwrap();
+        let transport = QuicTransportConfig::default();
+        let (endpoint, _) = raw_endpoint(&server, key, &r.relay.token, transport, alpn).await;
+        timeout(Duration::from_secs(20), endpoint.online()).await.unwrap();
+        let host = endpoint.clone();
+        let welcome = tokio::spawn(async move {
+            let guest = host.accept().await.unwrap().await.unwrap();
+            let (mut send, _recv) = guest.accept_bi().await.unwrap();
+            send.write_all(&[0]).await.unwrap();
+            guest
+        });
+        let (joining, _) = joined(&lily, r.code).await;
+        let guest = timeout(Duration::from_secs(20), welcome).await.unwrap().unwrap();
+        let shown = async || {
+            let info = endpoint.remote_info(guest.remote_id()).await.unwrap();
+            info.addrs().any(|a| a.addr().is_ip())
+        };
+        if relay_only {
+            sleep(Duration::from_secs(5)).await;
+            assert!(!shown().await);
+        } else {
+            let start = Instant::now();
+            while !shown().await {
+                assert!(start.elapsed() < Duration::from_secs(40), "this test sees no addresses at all");
+                sleep(Duration::from_millis(50)).await;
+            }
+        }
+        assert_eq!(joining.relay_only(), Some(relay_only));
+        endpoint.close().await;
+    }
 }
 
 /// A guest that leaves no room for the host's welcome must not keep its place.
