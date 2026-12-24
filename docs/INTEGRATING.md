@@ -17,7 +17,7 @@ Then see [your game](#each-game). Joining by address and LAN play stay as they a
 ## 1. The library
 
 ```toml
-lilypad = { git = "https://github.com/PNRxA/lilypad", tag = "v0.1.5" }
+lilypad = { git = "https://github.com/PNRxA/lilypad", tag = "v0.1.6" }
 ```
 
 * It runs on two threads of its own. Every call returns at once, so it can be used from `_process`.
@@ -27,6 +27,13 @@ lilypad = { git = "https://github.com/PNRxA/lilypad", tag = "v0.1.5" }
   are started from the editor run in a process of their own, so do not call `Lilypad::new` from `@tool` code.
 * It uses rustls 0.23 with `ring`, passes its provider explicitly, and does not touch the process-wide default. If your
   code relies on rustls picking `ring` by itself, that keeps working: no feature for another provider is turned on.
+* **SIGPIPE: use 0.1.6 or later, and look at your own sockets.** On Linux, writing to a connection that is gone ends the
+  whole program (exit code 141), unless it ignores that signal. Rust programs do, but a GDExtension is only a library, and
+  Godot does not do it for it. Lilypad blocks the signal in its own threads and leaves the rest of the program alone. If
+  your library has connections of its own, such as an embedded server or a WebSocket client on a tokio runtime, it has the
+  same trap: a plain `write` of Rust is safe, but `write_vectored` is not, and TLS uses that. Block SIGPIPE in
+  `on_thread_start` of your runtime, as `crates/lilypad/src/sigpipe.rs` does. Tests do not show this, as `cargo test` is a
+  Rust program: set the signal back with `libc::signal(libc::SIGPIPE, libc::SIG_DFL)` first.
 * It adds roughly 15 MB to a release build of the client library on Linux (about 6 MB zipped).
 * Rust 1.91 or later. Linux, Windows, macOS.
 * **macOS 10.14 is the oldest that can work on Intel, and 11.0 on Apple silicon** (there is none before). With Lilypad's

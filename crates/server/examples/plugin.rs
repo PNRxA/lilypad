@@ -1,6 +1,6 @@
 //! Stands for a game's library: tests/unload.rs loads it, uses it and unloads it, as an engine does.
 
-use lilypad::{Config, HostOptions, HostStatus, Hosting, Lilypad};
+use lilypad::{Config, HostOptions, HostStatus, Hosting, JoinOptions, JoinStatus, Joining, Lilypad};
 use std::time::Duration;
 
 // What godot-rust does in debug builds. Without it, glibc keeps a library loaded as long as there are threads with
@@ -17,26 +17,41 @@ std::arch::global_asm!(
 );
 
 pub struct Game {
-    hosting: Hosting,
+    session: Session,
     lily: Lilypad,
 }
 
+enum Session {
+    Host(Hosting),
+    Guest(Joining),
+}
+
+/// Joins with this code, or hosts without one.
+///
 /// # Safety
-/// `server` has to be the address of the lilypad server, `len` bytes long.
+/// `server` has to be the address of the lilypad server, `len` bytes long; the same for the code.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn start(server: *const u8, len: usize) -> *mut Game {
+pub unsafe extern "C" fn start(server: *const u8, len: usize, code: *const u8, code_len: usize) -> *mut Game {
+    let code = std::str::from_utf8(unsafe { std::slice::from_raw_parts(code, code_len) }).unwrap();
     let server = unsafe { std::slice::from_raw_parts(server, len) };
     let server = std::str::from_utf8(server).unwrap().parse().unwrap();
     let lily = Lilypad::new(Config { server, game: "a".into(), version: "1".into() }).unwrap();
-    let hosting = lily.host("127.0.0.1:9".parse().unwrap(), HostOptions::default());
-    Box::into_raw(Box::new(Game { hosting, lily }))
+    let session = if code.is_empty() {
+        Session::Host(lily.host("127.0.0.1:9".parse().unwrap(), HostOptions::default()))
+    } else {
+        Session::Guest(lily.join(code, JoinOptions::default()).unwrap())
+    };
+    Box::into_raw(Box::new(Game { session, lily }))
 }
 
 /// # Safety
 /// `game` has to be from `start`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn is_online(game: *const Game) -> bool {
-    unsafe { &*game }.hosting.status() == HostStatus::Online
+    match &unsafe { &*game }.session {
+        Session::Host(h) => h.status() == HostStatus::Online,
+        Session::Guest(j) => matches!(j.status(), JoinStatus::Connected { .. }),
+    }
 }
 
 /// # Safety

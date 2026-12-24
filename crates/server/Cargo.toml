@@ -35,6 +35,9 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 libloading = "0.8"
 
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 # For tests/unload.rs.
 [[example]]
 name = "plugin"

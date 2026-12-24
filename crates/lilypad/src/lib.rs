@@ -31,6 +31,7 @@ mod host;
 mod join;
 mod net;
 mod peers;
+mod sigpipe;
 mod stay;
 mod tunnel;
 #[doc(hidden)]
@@ -107,6 +108,7 @@ impl Inner {
         let rt = Arc::new(Mutex::new(Some(rt)));
         let mine = rt.clone();
         let work = move || {
+            sigpipe::block();
             let start = Instant::now();
             while !tasks.is_empty() && start.elapsed() < goodbye {
                 std::thread::sleep(Duration::from_millis(2));
@@ -165,6 +167,8 @@ impl Lilypad {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("lilypad")
+            // Also those for blocking work. All writing is done in these.
+            .on_thread_start(sigpipe::block)
             .enable_all()
             .build()
             .map_err(|e| Error::Local(e.to_string()))?;

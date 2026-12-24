@@ -1711,6 +1711,7 @@ dependencies = [
  "hyper-util",
  "iroh",
  "iroh-relay",
+ "libc",
  "libloading",
  "lilypad",
  "noq",
