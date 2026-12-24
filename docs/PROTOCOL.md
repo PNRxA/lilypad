@@ -54,7 +54,7 @@ For launchers and monitoring. No library needed:
 * address without: `GET https://HOST:PORT/status`, with the usual certificate check
 
 ```json
-{"service":"lilypad","status":"ok","version":"0.1.5"}
+{"service":"lilypad","status":"ok","version":"0.1.6"}
 ```
 
 | | |
@@ -188,7 +188,7 @@ Limits per address count an IPv6 /64 as one. The server keeps no log of addresse
 
 ## Versions
 
-0.1.0 to 0.1.5 work together, in any combination of host, guest and server, except for hosts of 0.1.5 that are relay
+0.1.0 to 0.1.6 work together, in any combination of host, guest and server, except for hosts since 0.1.5 that are relay
 only: those need 0.1.5 everywhere. What needs a newer one:
 
 | | | |
