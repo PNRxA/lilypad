@@ -102,7 +102,9 @@ that has Lilypad built in ([more](docs/INTEGRATING.md#without-a-change-to-the-se
   give every connection a new port. Those games go through your server, which costs its bandwidth and adds the way
   there and back.
 * **Players who are connected directly see each other's IP address**, as with any direct connection. "Relay only"
-  (`--relay-only`, or an option of the library) avoids that, on the side of whoever sets it.
+  (`--relay-only`, or an option of the library) avoids that. If the host sets it, nobody in the game sees anybody's address; a
+  guest who sets it hides their own. It is slower, and the lilypad server sees all addresses in any case. For hosts it needs
+  0.1.5 on all sides: older servers and guests are refused.
 * **Whoever runs the server has to be trusted**, as long as the games do not check the host's key themselves. It could sit
   in between and read along: [how that works, and what games can do](docs/PROTOCOL.md#what-it-protects-against).
 * When the server is down, games with a direct connection go on, and nobody new can join. Relayed games freeze: they

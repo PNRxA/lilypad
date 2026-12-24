@@ -54,7 +54,7 @@ For launchers and monitoring. No library needed:
 * address without: `GET https://HOST:PORT/status`, with the usual certificate check
 
 ```json
-{"service":"lilypad","status":"ok","version":"0.1.4"}
+{"service":"lilypad","status":"ok","version":"0.1.5"}
 ```
 
 | | |
@@ -143,8 +143,32 @@ registrations from older games for a change to be of use.
 
 ### What else is not protected
 
-Host and guest learn each other's addresses, those in their local networks included. "Relay only" keeps back one's
-own. Enough traffic from enough addresses can fill the server or its line, as with any home server.
+Host and guest learn each other's addresses, those in their local networks included, unless one of them is
+[relay only](#relay-only). Enough traffic from enough addresses can fill the server or its line, as with any home server.
+
+### Relay only
+
+An endpoint that is relay only has no UDP sockets and asks no router, so it has no addresses to give away. A guest who
+chooses that hides their own. **If the host does, it goes for all guests**, since 0.1.5:
+
+1. The host says so with `"relay_only": true` in its registration. The signature covers it: `\nrelay only` at the end of
+   the message. Older servers do not know that part, find the signature wrong, and refuse. So such a host cannot be
+   online by mistake on a server that would not tell the guests.
+2. Guests say `"obeys_relay_only": true` when they ask for the host. Who does not is refused, with the error `version` that
+   every version understands. A wrong version is still reported first.
+3. The answer has `"relay_only": true`, and the guest makes its endpoint accordingly. That comes after the answer: an
+   endpoint with addresses would send them as soon as it is connected.
+4. Such a host speaks `lilypad/1 relay only` instead of `lilypad/1` (ALPN). Whoever has not been told, by an answer that is
+   out of date for example, fails in the TLS handshake, before any addresses are sent.
+
+The host repeats it with every registration, and the server keeps it only together with the host. So after a restart of the
+server either the host is not there yet, or it is relay only. Requests without the new parts look the way 0.1.0 wrote them,
+apart from `obeys_relay_only`, which older servers ignore.
+
+What it does not do: **the server sees the addresses of everybody** who talks to it. It is trusted to pass this on truthfully.
+A lie about a genuine host only keeps guests from connecting, but a dishonest server could send them to a host of its own; it
+gains little, as it knows the public addresses already, only those in local networks would be new. Somebody who changes their
+own copy can show nobody's address but their own.
 
 ### Guessing codes
 
@@ -164,7 +188,8 @@ Limits per address count an IPv6 /64 as one. The server keeps no log of addresse
 
 ## Versions
 
-0.1.0 to 0.1.4 work together, in any combination of host, guest and server. What needs a newer one:
+0.1.0 to 0.1.5 work together, in any combination of host, guest and server, except for hosts of 0.1.5 that are relay
+only: those need 0.1.5 everywhere. What needs a newer one:
 
 | | | |
 | --- | --- | --- |
@@ -174,3 +199,4 @@ Limits per address count an IPv6 /64 as one. The server keeps no log of addresse
 | Strangers cannot block newcomers | 0.1.2 | The host |
 | A full game makes room for somebody who comes back after a crash | 0.1.3 | The host |
 | Guests who never connect to the game are let go | 0.1.4 | The host. Older guests say that the host has closed the game |
+| A relay-only host hides the guests, too | 0.1.5 | Everybody. Older servers and guests are refused, see [above](#relay-only) |

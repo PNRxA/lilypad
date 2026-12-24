@@ -17,7 +17,7 @@ Then see [your game](#each-game). Joining by address and LAN play stay as they a
 ## 1. The library
 
 ```toml
-lilypad = { git = "https://github.com/PNRxA/lilypad", tag = "v0.1.4" }
+lilypad = { git = "https://github.com/PNRxA/lilypad", tag = "v0.1.5" }
 ```
 
 * It runs on two threads of its own. Every call returns at once, so it can be used from `_process`.
@@ -107,8 +107,7 @@ and `ping`.
   program goes on.)
 * **Addresses:** host and guest learn each other's IP addresses, not only the public one but **those of all network
   interfaces, the local network and VPNs included**, whether the connection ends up direct or relayed. The host's are
-  sent as soon as somebody with the code connects. `relay_only: true` keeps a player's own ones from the other side, and
-  is slower. It does not keep the other side from sending theirs. Offer it as "Hide my IP address".
+  sent as soon as somebody with the code connects. Offer to [hide them](#hiding-ip-addresses).
 * **UPnP:** the library asks the router for a port (UPnP, NAT-PMP, PCP), which helps to connect directly.
   `lily.set_port_mapping(false)` before `host` or `join` turns that off, and nothing else.
 
@@ -145,6 +144,40 @@ every time somebody joins, so a list keeps out nobody. If your game has lasting 
 
 Guests with version 0.1.0 of the library are
 told "The host has closed the game or lost their connection" when they are kicked or find the doors closed.
+
+### Hiding IP addresses
+
+With `relay_only: true` everything goes through the lilypad server, which is slower.
+
+| Set by | |
+| --- | --- |
+| The host, in `HostOptions` | **Nobody in this session sees anybody's address.** Guests do the same by themselves, whatever their own option says |
+| A guest, in `JoinOptions` | The host does not see this guest's address. The guest may still see the host's |
+
+So the game has nothing to pass on: no marked codes, no message of its own. Offer it with two boxes, both off at first,
+and remember each by itself:
+
+| Where | Box | Below it |
+| --- | --- | --- |
+| Hosting | "Hide my IP address (slower)" | "Your friends' addresses are hidden too." |
+| Joining | "Hide my IP address (slower)" | |
+
+`joining.relay_only()` is `Some(true)` if the host hides everyone, as soon as the lilypad server has answered, and also after
+the end. Show the box for joining ticked and locked then, with "This host hides everyone's IP address.", and do not save
+that as the player's own choice. `Some(false)` says nothing about the player's own option. An option counts when hosting or
+joining starts; to change it, start again.
+
+It takes 0.1.5 on all three sides, and rather does not work than hide less:
+
+* With an **older lilypad server** a host with `relay_only` does not go online. The status is
+  `Retrying(Error::ServerCannotHide)`: "The online server needs an update before it can hide everyone's IP address, so nobody
+  can join yet." Hosting without the option works. So update the server before you release a game with this.
+* **Guests with an older Lilypad** are not let in. They get `VersionMismatch` with `newer, please update yours` as the version
+  of the host. A game that shows a text of its own for that should tell players to update.
+* A **host with an older Lilypad** hides only itself, as before, and `joining.relay_only()` is `Some(false)`.
+
+Do not promise more than that: the lilypad server sees the addresses of all players in any case. What players tell each
+other, or the game server passes on, is up to them and to the game.
 
 ## 4. Guests are not local
 
@@ -226,6 +259,7 @@ match lily.join(&typed, JoinOptions::default()) {
 | `BadCode`, `CodeNotFound` | Typed wrong; nobody online with it |
 | `WrongGame`, `VersionMismatch { host }` | |
 | `HostFull`, `HostNotOpen` | |
+| `VersionMismatch { host: "newer, please update yours" }` | Only up to 0.1.4: the host [hides everyone's address](#hiding-ip-addresses) |
 | `NotUsed` | Ends a connection that the client has not used for minutes |
 | `HostGone`, `Kicked` | Also end a running game. After `Kicked` do not join again by yourself |
 | `TimedOut` | The host is registered but does not answer |
