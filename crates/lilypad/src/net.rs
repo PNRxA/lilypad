@@ -166,7 +166,8 @@ impl Directory {
     async fn ask<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T, Failure> {
         let body = serde_json::to_vec(body).map_err(|_| Error::ServerUnreachable)?;
         let url = format!("https://{}:{}{path}", self.addr.host, self.addr.port);
-        let mut answer = self.http.post(url).body(body).send().await.map_err(unreachable)?;
+        let request = self.http.post(url).header("content-type", "application/json").body(body);
+        let mut answer = request.send().await.map_err(unreachable)?;
         let status = answer.status();
         let mut text = Vec::new();
         while let Some(part) = answer.chunk().await.map_err(unreachable)? {
