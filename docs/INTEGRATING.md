@@ -12,7 +12,7 @@ carries the TCP connections. What there is to do:
 7. [Dedicated servers](#7-dedicated-servers)
 8. [Test](#8-testing), including the [required tests](#required-tests)
 
-Then see [your game](#each-game). Joining by address and LAN play stay as they are.
+Joining by address and LAN play stay as they are.
 
 ## 1. The library
 
@@ -90,6 +90,11 @@ Start the embedded server on a loopback port, then put it online:
 ```rust
 let hosting = lily.host(guest_listener_addr, HostOptions { max_guests: 7, ..Default::default() });
 ```
+
+* Loopback is enough: the server need not listen on the local network for this.
+* If being first gives rights, let the host in before calling `lily.host`.
+* If the game has room codes of its own, guests would need two. Create the host's room first, and put guests into it or
+  show them the rooms.
 
 `max_guests` counts computers without the host's own. **Best set it two higher than the free seats, and let the game server
 count the seats**: a friend whose game has crashed can then come back at once and get their seat again, while their old
@@ -190,8 +195,8 @@ other, or the game server passes on, is up to them and to the game.
 
 ## 4. Guests are not local
 
-**The game server sees every guest as coming from 127.0.0.1.** Each of the games exempts loopback from limits, and
-some give it special rights. Without this step a stranger with a code is treated like the player at this computer.
+**The game server sees every guest as coming from 127.0.0.1.** Many games exempt loopback from limits, and some give it
+special rights. Without this step a stranger with a code is treated like the player at this computer.
 
 **Give guests a listener of their own** on `127.0.0.1:0` that only Lilypad is told about, and use the address that
 `PeerTable::guest_ip` returns in place of the real one, for everything:
@@ -209,7 +214,9 @@ let peers = lily.peers();
 let guests: Who = Arc::new(move |addr| peers.guest_ip(addr)); // for the listener given to lily.host()
 ```
 
-With a function the server crate does not need Lilypad.
+With a function the server crate does not need Lilypad. Pass on `ip` only, not the `SocketAddr`, so that nothing further
+in can use the real address by mistake. Both listeners belong to one server and share its rooms, players and limits: two
+servers would each have their own, and host and guests would not meet.
 
 > [!CAUTION]
 > **Never trust `X-Forwarded-For` or similar headers on the guests' listener, even if the server trusts them on its normal
@@ -356,7 +363,10 @@ to anybody but the server it is talking to. A signature does that, if it covers 
    somebody in between would hope for. No signature because the client does not know the id is a new player.
 
 As with `Who`, the server crate does not need Lilypad for this: give each listener a function that returns
-`Option<[u8; 32]>`.
+`Option<[u8; 32]>`. If this changes your handshake, raise the protocol version.
+
+If your client asks the player when a server it knows has another address, keep that question for games joined by code
+until the host's key is signed: up to then nothing else stops somebody in between.
 
 Why this holds:
 
@@ -461,6 +471,8 @@ typing the old code after a new one.
 
 1. **A guest who joins through Lilypad gets no rights of the local player**, tested through a real
    `lily.host` and `lily.join`, not with a made-up address. The local player still has them.
+   If the server chooses who is host, end the local player's connection as well and look for some seconds: the guest must
+   not become host then. While the local player is there, that proves nothing.
 2. A connection to the guests' listener that does not come from Lilypad gets none either.
 3. A client that joined by code does nothing it only does for servers on its own computer.
 4. If the server can trust a proxy: with that switched on, a guest who sends `X-Forwarded-For: 127.0.0.1` is still a guest.
@@ -476,98 +488,3 @@ If players can come back to a saved game:
 7. The host drops its `Hosting` and hosts again, while the game server goes on: a guest who joins with the new code gets
    their seat.
 8. A signature made without a host is refused on the guests' listener, and one with a host on the normal listener.
-
-## Each game
-
-As of December 2026; line numbers move, names less so.
-
-### Hearthmoor: the most dangerous one
-
-In a solo game **whoever comes from loopback counts as the player at this computer**: `crates/server/src/net.rs`,
-`connection()`, `local: shared.solo && !tuning.trust_proxy && peer.is_loopback() && !request.forwarded`. In `game.rs`,
-`host()` makes the first connected player with `local` the host, and `claim` and `ask_to_co_rule` lift their limits.
-
-Tried with the game as it is: a guest through Lilypad is not host at first, because the real one is, but **becomes host as
-soon as the host's own connection is gone for a moment**, and has no limits all along. Today the host only gets a badge
-and the speed of a world they are alone in; whatever the host may do in future, guests could do as well.
-
-* `net.rs`, `accept_loop`: take a `who: Who`, and call it right after `listener.accept()`. Pass the result to
-  `connection()` as the only address: it replaces `let peer = addr.ip().to_canonical()`, so that the exemption from
-  `connections_per_ip`, `Peer::ip` and `Peer::local` all follow from it. Do not leave the `SocketAddr` in reach.
-* `lib.rs`, `spawn_with`: the first listener gets `|addr| addr.ip()`. `Door::open` stays as it is for the LAN. New:
-  `Door::open_for(bind, max_players, who)`, which passes `who` to `accept_loop`.
-* Client, `crates/client/src/net.rs`: next to `open_to_friends`, open a second door on `127.0.0.1:0` with
-  `open_for(.., guests)` and give its address to `lily.host`. **Never give Lilypad `ServerHandle::addr`**, the solo
-  player's own listener, nor the address of the LAN door.
-* `Target::Remote` is right for a joined game.
-* **Required test** in `crates/server/tests`: solo server; Ana connects to `s.addr` and is host. Bob comes through
-  `open_for`, `lily.host` and `lily.join`. **Then drop Ana's connection** and check Bob's `PlayerInfo::host` for some
-  seconds: it has to stay false. Looking only while Ana is there proves nothing, that passes without the change too. The
-  same for a Bob who connects straight to the guests' door. With exactly this change both hold, and the existing tests of
-  the server still pass.
-* Version: `hm_protocol::PROTOCOL_VERSION`. Dedicated: `spawn`, then `handle.door().open_for(..)`.
-
-### Dassie Bay
-
-* Server, `crates/server/src/net.rs`: `listen()` calls `origin(addr.ip())` for the gate; `greet()` uses `addr.ip()` with the
-  trusted proxies; `connection()` accepts `old_token`, which opens an old save, only from loopback. Replace the address
-  once in `listen()`, right after `accept`, and hand that one on: `origin` then limits guests one by one, and
-  `old_token` is refused. A guest's address is no trusted proxy, so forwarded headers are ignored.
-* `ServerConfig` has one `bind`. Add a second listener for guests, `listen()`ing on the same `Net`. `Local::start` keeps its
-  own on loopback, and hosting online does not need `public`, which listens on all networks.
-* **Client, `crates/client/src/net.rs`, `at_home()`**: true for any loopback address. It then sends `old_token`, with
-  which somebody else could open the player's old save, **and skips the check whether this is the bay it knows**
-  (`known.doubt`). For a game joined by code it must be false.
-* Bays have an id and players sign in with a key, so [coming back](#coming-back-to-a-saved-game) works already. What is
-  missing is the host: `signed_words` in `handshake.rs` covers the version, the challenge and the bay's id only, so a
-  stranger can pass on the greeting of your friend's bay and sign in there as you. Add the host as above: one byte, and the
-  32 bytes of the key or zeros, at the end. `Identity::answer` gets it from `joining.host_id()`, `verify` from the
-  listener. It changes the handshake, so raise `PROTOCOL_VERSION`.
-* `known` files bays by URL. For joined games use `lilypad:` and the `host_id`, not `127.0.0.1:port`. A friend's bay then has
-  a new address every session, and `doubt` answers `Moved`. **Until the host is signed, keep that question**: it is all
-  that stops the stranger. Afterwards it need not be asked any more for games joined by code. For those joined by
-  address it stays.
-* Version: `PROTOCOL_VERSION`; the hash of the content stays in the greeting. The `password` works as before, and is not
-  needed with a code.
-
-### Tusk & Tide
-
-* `crates/server/src/conn.rs`, `handle(hub, tcp, peer)`: `hub.admit_socket(peer.ip())` and `client_ip(.., peer.ip())` are the
-  two places. Loopback has no special rights, but without the change all guests count as one address for
-  `max_connections_per_ip` and share its rate limits.
-* `Embedded::start(bind, data_dir)` listens once. Let it take a second listener with its `Who`, served by the same hub, or
-  replace the address in `Server::run` before `conn::handle`. In the client (`client.rs`) do not set `lan`: loopback is enough.
-* `Config::embedded` allows 32 connections and closes the room when the local player has left; both are fine.
-* Tokens for coming back are filed by server (`LOCAL` for the own one). File those of joined games under
-  `lilypad:` and the `host_id`, never under `LOCAL`, the URL or the code. That is for one session: for saved games sign the
-  host's key, see [coming back](#coming-back-to-a-saved-game). If you have already begun to sign the code, replace it by
-  the 32 bytes of `host_id`: with the code, guests who are inside cannot reconnect after `new_code()`.
-* A guest needs the room code as well as the Lilypad code. Better: the host's room is created first, and guests are shown
-  the rooms or put into the only one.
-* Version: `PROTOCOL_VERSION`.
-
-### Tumblefire
-
-* The server uses the address of a connection in two places: `Door::arrive` (how many connections, and how fast) and
-  `connection::run` (guessing room codes and the like). Both need the address from `who`: replace it once, right after
-  `accept`, and pass on nothing else. `limits::identify` returns `None` for loopback, so guests would have no limits.
-* A server has one `Door` and one `Rooms`. A second `serve_until` would make another of each, and host and guests would
-  not meet. Accept from both listeners in one server, sharing the two.
-* The client crate does not contain the server yet: add `tumblefire-server` and run
-  `serve_until` on a thread with a tokio runtime.
-* Guests need the room code too: see Tusk & Tide. Version: `PROTOCOL_VERSION`.
-
-### Co-op Action RPG
-
-**Written before the server stored worlds (protocol 23); where this differs from the game's code, the code is right.**
-
-* `crates/server/src/lib.rs`, `serve_with(listener, shutdown, Limits { max_connections })`: the address is used in the log
-  only, and there are no limits per address or rights for local players. Nothing has to change there for safety, and one
-  listener on `127.0.0.1:0` can serve the host and the guests. Required test 1 still applies.
-* `coop-server` is only a dev-dependency of the client: make it a normal one, and run `serve_with` on a thread with a tokio
-  runtime.
-* Worlds have a code of their own, made by whoever comes first. On an embedded server use one fixed world code, so that
-  guests need the Lilypad code only. Let the host in before calling `lily.host`, so that the host is the first
-  authority.
-* `DEFAULT_SERVER` is `ws://127.0.0.1:7777`: do not save the URL of a joined game as `last_address`.
-* Version: `coop_protocol::PROTOCOL_VERSION`.
