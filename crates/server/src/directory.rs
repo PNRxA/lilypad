@@ -4,7 +4,7 @@
 //! code of a key without asking, and asking is limited. After a restart hosts report back and get the same
 //! codes. Those of permanent hosts are written down, so that they stay theirs while they are offline.
 
-use crate::limits::{Meter, Rate, customer, lock, network};
+use crate::limits::{Meter, PER_NETWORK, Rate, customer, lock, network};
 use iroh::{EndpointId, SecretKey};
 use lilypad::{Code, wire::*};
 use std::{
@@ -23,7 +23,7 @@ const TOKEN_TIME: u64 = 48 * 3600;
 
 #[derive(Clone, Debug)]
 pub struct Limits {
-    /// Hosts in total and per address.
+    /// Hosts in total and per address. A network may have a few times as many.
     pub hosts: usize,
     pub hosts_per_ip: usize,
     /// New hosts per address.
@@ -187,6 +187,15 @@ impl Directory {
         Code::from_hash(hash.finalize().as_bytes())
     }
 
+    /// May one more host be from there, besides this one?
+    fn has_room(&self, hosts: &HashMap<Code, Host>, ip: IpAddr, except: Option<Code>) -> bool {
+        let others = || hosts.iter().filter(|(c, _)| Some(**c) != except).map(|(_, h)| h.ip);
+        let each = self.limits.hosts_per_ip;
+        others().filter(|other| *other == ip).count() < each
+            && others().filter(|other| network(*other) == network(ip)).count()
+                < each.saturating_mul(PER_NETWORK)
+    }
+
     pub fn register(&self, r: Register, ip: IpAddr) -> Result<Registered, Refusal> {
         let odd = !valid_game(&r.game) || !valid_version(&r.version) || (r.keep && r.round > 0);
         if odd || !r.is_genuine() {
@@ -196,10 +205,16 @@ impl Directory {
         let ip = customer(ip);
         let answer = |code| Ok(Registered { code, relay: self.admit(r.host), renews: true });
         let mut hosts = lock(&self.hosts);
-        let known = hosts.iter_mut().find(|(_, h)| h.id == r.host && h.game == r.game);
-        if let Some((&code, h)) = known {
+        let known = hosts.iter().find(|(_, h)| h.id == r.host && h.game == r.game).map(|(code, _)| *code);
+        let moves = known.is_some_and(|code| self.has_room(&hosts, ip, Some(code)));
+        if let Some((code, h)) = known.and_then(|code| Some((code, hosts.get_mut(&code)?))) {
             if h.round == r.round {
-                (h.version, h.ip, h.seen) = (r.version, ip, Instant::now());
+                (h.version, h.seen) = (r.version, Instant::now());
+                // Where there is no room for it, it still counts at its old address, or moving would be a way
+                // around the limit. That is no reason to take a game offline.
+                if moves {
+                    h.ip = ip;
+                }
                 h.relay_only = r.relay_only;
                 if r.keep {
                     self.keep(code, r.host);
@@ -213,9 +228,7 @@ impl Directory {
             // The old code is void, whatever becomes of the new one.
             hosts.remove(&code);
         }
-        if hosts.values().filter(|h| h.ip == ip).count() >= self.limits.hosts_per_ip
-            || !self.new_hosts.take(ip)
-        {
+        if !self.has_room(&hosts, ip, None) || !self.new_hosts.take(ip) {
             return Err(Refusal::TooMany);
         }
         if hosts.len() >= self.limits.hosts {
@@ -463,6 +476,41 @@ mod tests {
         assert_eq!((0..4).filter(|_| new(&d, 1).is_none()).count(), 3);
         assert!(new(&d, 2).is_none() && new(&d, 2).is_none());
         assert!(matches!(new(&d, 2), Some(Refusal::Full)) && d.is_full());
+
+        // A network has room for four times as many as an address.
+        let d = directory(Limits { hosts_per_ip: 3, ..Default::default() });
+        assert_eq!((0..40).filter(|n| new(&d, n % 10).is_none()).count(), 12);
+        let elsewhere = Register::new(&SecretKey::generate(), "a", "1", false, 0, unix_time());
+        assert!(d.register(elsewhere, [198, 51, 100, 1].into()).is_ok());
+    }
+
+    /// Hosts whose address changes stay online, but do not get around the limits.
+    #[test]
+    fn moving_hosts_are_counted_where_there_is_room() {
+        let d = directory(Limits { hosts_per_ip: 1, ..Default::default() });
+        let register = |host: &SecretKey, from: IpAddr| {
+            d.register(Register::new(host, "a", "1", false, 0, unix_time()), from).map(|r| r.code).ok()
+        };
+        let counted = |code| lock(&d.hosts)[&code].ip;
+        let far = |n| IpAddr::from([198, 51, 100, n]);
+        let (a, b) = (SecretKey::generate(), SecretKey::generate());
+        let (code, _) = (register(&a, ip(1)).unwrap(), register(&b, ip(2)).unwrap());
+        assert_eq!(register(&a, ip(2)), Some(code), "still online");
+        assert_eq!(counted(code), ip(1), "no room for two at that address");
+        assert_eq!(register(&a, ip(3)), Some(code));
+        assert_eq!(counted(code), ip(3));
+
+        for n in 0..4 {
+            register(&SecretKey::generate(), far(n)).unwrap();
+        }
+        assert_eq!(register(&a, far(9)), Some(code));
+        assert_eq!(counted(code), ip(3), "nor in that network");
+        // Within a full network it may move.
+        assert!(register(&SecretKey::generate(), ip(4)).is_some());
+        assert!(register(&SecretKey::generate(), ip(5)).is_some());
+        assert!(register(&SecretKey::generate(), ip(6)).is_none());
+        assert_eq!(register(&a, ip(7)), Some(code));
+        assert_eq!(counted(code), ip(7));
     }
 
     #[test]
