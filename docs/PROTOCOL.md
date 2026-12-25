@@ -68,7 +68,8 @@ For launchers and monitoring. No library needed:
 | 429 | Asked too often |
 
 `full` is `true` while there is no room for new games or connections; those that are there go on. Servers before 0.2.0
-do not have it, and say `degraded` instead.
+do not have it, and say `degraded` instead. A server that has no TCP connections left, in total or for the address that
+asks, cannot say so: it closes new ones without an answer, those for `/status` and `/healthz` included.
 
 Online play is available if the answer is 200 with `service` = `lilypad` and `status` = `ok`, also with `full`: that
 only means that new ones may be turned away. Ignore fields you do not know. Anything else, or nothing within 5 seconds,
@@ -113,6 +114,22 @@ wrong code. That also happens if the host has changed its code or `relay_only` j
 Before 0.2.0 all hosts spoke `lilypad/1`, or `lilypad/1 relay only`. Whoever knew the key of a host and had any token
 for the relay learned its addresses without the code. Guests still offer the old name next to the new one, for older
 hosts. Hosts do not.
+
+**Debug logs of iroh contain this name and the host's key**, and with both the code can be found by trying. Treat them
+like the code, and do not publish them. The command line tool leaves the name out, whatever `RUST_LOG` says.
+
+## Tokens for the relay
+
+A token is good for one key and 48 hours, and only for a server with the key that made it. The relay looks at it when
+somebody connects, not later.
+
+* **Hosts** get a new one with every registration. iroh keeps using the first one for as long as it uses a relay. So when
+  the relay refuses it, after a restart of the server for example, a host gives iroh the relay once more, with the token
+  of the latest answer and a URL that differs only in its fragment (`#1`, `#2`, ...). That is never sent, so it works with
+  every server and proxy, and guests need not know. Hosts before 0.2.0 do not do that: once they have been online for 48
+  hours, or if the server gets another key, they cannot come back until they are restarted.
+* **Guests** get one when they join, and no other. After 48 hours, or if the server gets another key, a guest who loses
+  the relay does not get back to it. A direct game goes on without; a relayed one ends, and the guest has to join again.
 
 ## What it protects against
 **Debug logs of iroh contain this name and the host's key**, and with both the code can be found by trying. Treat them
@@ -274,6 +291,7 @@ What needs a newer version:
 | Guests who never connect to the game are let go | 0.1.4 | The host. Older guests say that the host has closed the game |
 | A relay-only host hides the guests, too | 0.1.5 | Everybody. Older servers and guests are refused, see [above](#relay-only) |
 | Nobody gets the host's addresses without the code | 0.2.0 | The host. Older guests cannot join it |
+| Back online after 48 hours, or with another key of the server | 0.2.0 | The host. Older ones have to be restarted, see [above](#tokens-for-the-relay) |
 | More than one `PIN` in an address | 0.2.0 | Everybody who is given that address |
 | Dedicated servers keep their codes if the server's key changes | 0.2.0 | The server, before that happens |
 | Back online after 48 hours, or with another key of the server | 0.2.0 | The host. Older ones have to be restarted, see [above](#tokens-for-the-relay) |

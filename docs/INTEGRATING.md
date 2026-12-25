@@ -372,8 +372,10 @@ Why this holds:
 What it does not do: a **new** player has no seat yet that could be protected, and somebody in between can take part in
 the game as that player from the first day. Those who want to be sure compare `host_id` by another way, such as an
 invitation that carries it next to the code. Compare all of it: a key with the same first digits can be found by trying.
-With hosts since 0.2.0 it is no secret: knowing it without the code gives nobody anything. Older hosts tell their
-addresses to whoever knows it, so do not pass on theirs.
+With hosts since 0.2.0, knowing it without the code reveals no addresses and lets nobody in. But whoever has it can get in
+the way of newcomers ([more](PROTOCOL.md#after-a-new-code)), so pass it on with the code and do not publish it. Older hosts
+tell their addresses to whoever knows it, so do not pass on theirs. Nor publish debug logs of iroh: they contain the key
+and something [from which the code can be computed](PROTOCOL.md#the-code-in-the-handshake).
 
 And it proves the player to the server, not the server to the player: somebody in between can still pretend to be the
 saved game and show something made up. If that matters, let the saved game have a key pair as well, use its public key as
