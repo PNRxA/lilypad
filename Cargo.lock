@@ -1670,8 +1670,9 @@ dependencies = [
 
 [[package]]
 name = "lilypad"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
+ "blake3",
  "data-encoding",
  "iroh",
  "iroh-relay",
@@ -1688,7 +1689,7 @@ dependencies = [
 
 [[package]]
 name = "lilypad-cli"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1699,7 +1700,7 @@ dependencies = [
 
 [[package]]
 name = "lilypad-server"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",

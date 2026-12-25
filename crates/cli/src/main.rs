@@ -61,6 +61,12 @@ enum Command {
 async fn main() -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env();
     let filter = filter.unwrap_or_else(|_| "error,lilypad=info".into());
+    // These would log what the code can be computed from, and logs get published. A RUST_LOG that names something
+    // more specific still wins.
+    let filter = filter
+        .add_directive("iroh::_events::conn=off".parse()?)
+        .add_directive("iroh::endpoint=warn".parse()?)
+        .add_directive("rustls=info".parse()?);
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))

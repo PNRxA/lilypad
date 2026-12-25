@@ -16,6 +16,17 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     stop_grace_period: 10s
+    # So that neither the log nor an attack takes more of this computer than it should.
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    mem_limit: 1g
+    pids_limit: 200
+    ulimits:
+      # Every connection needs one.
+      nofile: 16384
 
 volumes:
   lilypad:

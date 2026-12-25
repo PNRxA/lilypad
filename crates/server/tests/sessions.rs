@@ -2,13 +2,17 @@
 
 use iroh::{
     Endpoint, EndpointAddr, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
-    endpoint::{Connection, ConnectionError, QuicTransportConfig, presets},
+    endpoint::{
+        ConnectError, ConnectOptions, ConnectingError, Connection, ConnectionError, QuicTransportConfig,
+        TransportErrorCode, presets,
+    },
 };
 use iroh_relay::{RelayQuicConfig, tls::CaTlsConfig};
 use lilypad::{
     Code, Config, Error, HostOptions, HostStatus, Hosting, JoinOptions, JoinStatus, Joining, Lilypad, Route,
     wire::{
-        ALPN, ALPN_RELAY_ONLY, Found, JOIN, Join, NEWER, REGISTER, Refusal, Register, Registered, unix_time,
+        Found, JOIN, Join, NEWER, OLD_ALPN, OLD_ALPN_RELAY_ONLY, REGISTER, Refusal, Register, Registered,
+        alpn, unix_time,
     },
 };
 use lilypad_server::{Limits, Rate, Server};
@@ -43,9 +47,15 @@ async fn serve(change: impl Fn(&mut lilypad_server::Config)) -> Server {
 
 /// The same server again. The system may take a moment to give the port back.
 async fn start_again(port: u16) -> Server {
+    start_changed(port, |_| {}).await
+}
+
+async fn start_changed(port: u16, change: impl Fn(&mut lilypad_server::Config)) -> Server {
     let start = Instant::now();
     loop {
-        match Server::start(config(port)).await {
+        let mut c = config(port);
+        change(&mut c);
+        match Server::start(c).await {
             Ok(server) => return server,
             Err(e) => assert!(start.elapsed() < Duration::from_secs(20), "{e:#}"),
         }
@@ -195,12 +205,12 @@ async fn wrong_everything() {
 
     // Another server on the same address, and none.
     let mut other = server.address("127.0.0.1");
-    other.pin = Some([1; 32]);
+    other.pins = vec![[1; 32]];
     let lily = |server| Lilypad::new(Config { server, game: "a".into(), version: "1".into() }).unwrap();
     assert_eq!(refused(&lily(other.clone()), code).await, Error::ServerNotTrusted);
     let hosting = lily(other.clone()).host(target, HostOptions::default());
     assert_eq!(hosting.online().await, Err(Error::ServerNotTrusted));
-    other.pin = None;
+    other.pins.clear();
     assert_eq!(refused(&lily(other.clone()), code).await, Error::ServerNotTrusted, "no known authority");
     other.port = TcpListener::bind((LOCAL, 0)).await.unwrap().local_addr().unwrap().port();
     assert_eq!(refused(&lily(other.clone()), code).await, Error::ServerUnreachable);
@@ -263,6 +273,160 @@ async fn the_server_restarts() {
     round_trip(addr, b"new guest").await;
     open.write_all(b"x").await.unwrap();
     assert_eq!(open.read_u8().await.unwrap(), b'x');
+}
+
+/// For good: at first the two sides may choose different ways, and give up one that the other has just taken.
+async fn settled(hosting: &Hosting, joining: &Joining) {
+    let mut since = Instant::now();
+    until("a direct route", || {
+        let direct = matches!(joining.status(), JoinStatus::Connected { route: Route::Direct, .. })
+            && hosting.peers().iter().all(|p| p.route == Route::Direct);
+        if !direct {
+            since = Instant::now();
+        }
+        since.elapsed() > Duration::from_secs(1)
+    })
+    .await;
+}
+
+/// Sends a byte every now and then over one connection, for as long as this value lives. Every answer has to come
+/// within this time.
+struct Playing(tokio::task::JoinHandle<()>);
+
+impl Playing {
+    async fn start(addr: SocketAddr, patience: Duration) -> Playing {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        Playing(tokio::spawn(async move {
+            for n in (0..=255u8).cycle() {
+                tcp.write_all(&[n]).await.unwrap();
+                assert_eq!(timeout(patience, tcp.read_u8()).await.expect("no interruption").unwrap(), n);
+                sleep(Duration::from_millis(50)).await;
+            }
+        }))
+    }
+    async fn stop(self) {
+        // Long enough for another answer.
+        sleep(Duration::from_millis(500)).await;
+        assert!(!self.0.is_finished(), "{:?}", self.0.await);
+        self.0.abort();
+    }
+}
+
+/// Dedicated servers run for longer than a token for the relay is good. Iroh would go on with the first one for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosts_come_back_with_an_expired_token() {
+    let server = serve(|c| c.limits.token_time = Duration::from_secs(6)).await;
+    let port = server.local_addr().port();
+    let (target, _) = echo().await;
+    let (host, guest) = (game(&server, "a", "1"), game(&server, "a", "1"));
+    let start = Instant::now();
+    let hosting = host.host(target, HostOptions::default());
+    let code = online(&hosting).await;
+    let (joining, addr) = joined(&guest, code).await;
+    settled(&hosting, &joining).await;
+    let playing = Playing::start(addr, Duration::from_secs(2)).await;
+
+    // Twice: the way back is there again the next time, and has a token of its own.
+    let mut server = Some(server);
+    for token_time in [6, 48 * 3600] {
+        sleep(Duration::from_secs(8)).await;
+        server.take().unwrap().shut_down().await;
+        until("the host to notice", || matches!(hosting.status(), HostStatus::Retrying(_))).await;
+        let again = start_changed(port, |c| c.limits.token_time = Duration::from_secs(token_time)).await;
+        until("the host to be back", || hosting.status() == HostStatus::Online).await;
+        assert_eq!(hosting.code(), Some(code));
+        for relay_only in [false, true] {
+            let joining = guest.join(&code.to_string(), JoinOptions { relay_only }).unwrap();
+            let addr = timeout(Duration::from_secs(20), joining.connected()).await.unwrap().unwrap();
+            round_trip(addr, b"new guest").await;
+        }
+        server = Some(again);
+    }
+    assert!(start.elapsed() > Duration::from_secs(16));
+    playing.stop().await;
+    assert!(matches!(joining.status(), JoinStatus::Connected { route: Route::Direct, .. }));
+}
+
+/// Only the host's token has expired. Its guest, whom it knows by the old way to the relay, is there on the new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn relayed_guests_stay_when_the_host_needs_a_new_token() {
+    let server = serve(|c| c.limits.token_time = Duration::from_secs(12)).await;
+    let port = server.local_addr().port();
+    let (target, _) = echo().await;
+    let (host, guest) = (game(&server, "a", "1"), game(&server, "a", "1"));
+    let start = Instant::now();
+    let hosting = host.host(target, HostOptions::default());
+    let code = online(&hosting).await;
+    // Proves that the relay knows the host as well, or closing it might miss a connection that is just coming in.
+    joined(&guest, code).await;
+    // The host gets back in with the token it has, and guests get better ones from now on.
+    server.shut_down().await;
+    until("the host to notice", || matches!(hosting.status(), HostStatus::Retrying(_))).await;
+    let server = start_again(port).await;
+    until("the host to be back", || hosting.status() == HostStatus::Online).await;
+    assert!(start.elapsed() < Duration::from_secs(12), "too slow for this test");
+    let joining = guest.join(&code.to_string(), JoinOptions { relay_only: true }).unwrap();
+    let addr = timeout(Duration::from_secs(20), joining.connected()).await.unwrap().unwrap();
+    let playing = Playing::start(addr, Duration::from_secs(20)).await;
+
+    sleep(Duration::from_secs(14).saturating_sub(start.elapsed())).await;
+    server.shut_down().await;
+    until("the host to notice", || matches!(hosting.status(), HostStatus::Retrying(_))).await;
+    let _server = start_again(port).await;
+    until("the host to be back", || hosting.status() == HostStatus::Online).await;
+    round_trip(addr, b"still inside").await;
+    // Iroh gives up the old way after a minute.
+    sleep(Duration::from_secs(70)).await;
+    round_trip(addr, b"much later").await;
+    playing.stop().await;
+    assert_eq!(hosting.status(), HostStatus::Online);
+    assert_eq!(hosting.peers().len(), 1);
+}
+
+/// The spare key takes over under a running dedicated server.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosts_come_back_to_another_key() {
+    let codes = std::env::temp_dir().join(format!("lilypad-swap-codes-{}", std::process::id()));
+    let identity = std::env::temp_dir().join(format!("lilypad-swap-id-{}", std::process::id()));
+    let server = serve(|c| c.codes = Some(codes.clone())).await;
+    let port = server.local_addr().port();
+    let spare = SecretKey::generate();
+    let mut addr = server.address("127.0.0.1");
+    addr.pins.push(*spare.public().as_bytes());
+    let lily =
+        || Lilypad::new(Config { server: addr.clone(), game: "a".into(), version: "1".into() }).unwrap();
+    let (host, guest) = (lily(), lily());
+    let (target, _) = echo().await;
+    let hosting = host.host(target, HostOptions { identity: Some(identity.clone()), ..Default::default() });
+    let code = online(&hosting).await;
+    let (joining, at) = joined(&guest, code).await;
+    settled(&hosting, &joining).await;
+    let playing = Playing::start(at, Duration::from_secs(2)).await;
+
+    server.shut_down().await;
+    until("the host to notice", || matches!(hosting.status(), HostStatus::Retrying(_))).await;
+    let server = start_changed(port, |c| {
+        c.key = spare.clone();
+        c.codes = Some(codes.clone());
+    })
+    .await;
+    assert_eq!(server.address("127.0.0.1").pins, [*spare.public().as_bytes()]);
+    until("the host to be back", || hosting.status() == HostStatus::Online).await;
+    assert_eq!(hosting.code(), Some(code), "written down");
+    for relay_only in [false, true] {
+        let joining = guest.join(&code.to_string(), JoinOptions { relay_only }).unwrap();
+        let addr = timeout(Duration::from_secs(20), joining.connected()).await.unwrap().unwrap();
+        round_trip(addr, b"new guest").await;
+        if !relay_only {
+            settled(&hosting, &joining).await;
+        }
+    }
+    playing.stop().await;
+    assert!(matches!(joining.status(), JoinStatus::Connected { route: Route::Direct, .. }));
+    drop(hosting);
+    for file in [codes, identity] {
+        std::fs::remove_file(file).unwrap();
+    }
 }
 
 fn noise(seed: u64, len: usize) -> Vec<u8> {
@@ -500,13 +664,13 @@ async fn raw_endpoint(
     key: SecretKey,
     token: &str,
     transport: QuicTransportConfig,
-    alpn: &[u8],
+    accepts: &[u8],
 ) -> (Endpoint, RelayUrl) {
     let url: RelayUrl = format!("https://{}", server.local_addr()).parse().unwrap();
     let relay = RelayConfig::new(url.clone(), None).with_auth_token(token);
     let endpoint = Endpoint::builder(presets::Minimal)
         .secret_key(key)
-        .alpns(vec![alpn.to_vec()])
+        .alpns(vec![accepts.to_vec()])
         .relay_mode(RelayMode::Custom(RelayMap::from_iter([relay])))
         .ca_tls_config(trusting())
         .transport_config(transport)
@@ -517,20 +681,153 @@ async fn raw_endpoint(
 }
 
 /// Knows the code and speaks the protocol, but does not have to be polite about it.
-async fn raw_guest(server: &Server, code: Code, transport: QuicTransportConfig) -> (Endpoint, EndpointAddr) {
+async fn raw_guest(
+    server: &Server,
+    code: Code,
+    transport: QuicTransportConfig,
+) -> (Endpoint, EndpointAddr, Vec<u8>) {
     let key = SecretKey::generate();
-    let (guest, obeys_relay_only) = (key.public(), true);
-    let ask = Join { guest, game: "a".into(), version: "1".into(), code, obeys_relay_only };
+    let (guest, obeys_relay_only, knows_tag) = (key.public(), true, true);
+    let ask = Join { guest, game: "a".into(), version: "1".into(), code, obeys_relay_only, knows_tag };
     let found: Found = serde_json::from_str(&post(server, JOIN, &ask).await).unwrap();
-    let (endpoint, url) = raw_endpoint(server, key, &found.relay.token, transport, ALPN).await;
+    let (endpoint, url) = raw_endpoint(server, key, &found.relay.token, transport, b"none").await;
     let host = EndpointAddr::new(found.host).with_relay_url(url);
-    (endpoint, host)
+    (endpoint, host, alpn(&found.host, found.relay_only, &code))
 }
 
 async fn stranger(server: &Server, code: Code, transport: QuicTransportConfig) -> (Endpoint, Connection) {
-    let (endpoint, host) = raw_guest(server, code, transport).await;
-    let connection = timeout(Duration::from_secs(20), endpoint.connect(host, ALPN)).await.unwrap().unwrap();
+    let (endpoint, host, alpn) = raw_guest(server, code, transport).await;
+    let connection = timeout(Duration::from_secs(20), endpoint.connect(host, &alpn)).await.unwrap().unwrap();
     (endpoint, connection)
+}
+
+/// Fails in the TLS handshake, as the host does not speak that protocol.
+fn is_mute(attempt: Result<(), ConnectError>) -> bool {
+    let Err(e) = attempt else { return false };
+    let ConnectError::Connecting { source: ConnectingError::ConnectionError { source, .. }, .. } = &e else {
+        panic!("{e:?}")
+    };
+    matches!(source, ConnectionError::ConnectionClosed(c) if c.error_code == TransportErrorCode::crypto(120))
+}
+
+/// Who knows the host's key, from an earlier session for example, but not the code gets nothing out of the host. The
+/// relay lets them through: anybody can have a token, by joining a game of their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_code_the_host_gives_no_addresses() {
+    let server = serve(|_| {}).await;
+    let (target, _) = echo().await;
+    let lily = game(&server, "a", "1");
+    let hosting = lily.host(target, HostOptions::default());
+    let code = online(&hosting).await;
+    let id = iroh::EndpointId::from_bytes(hosting.host_id().unwrap().as_bytes()).unwrap();
+    let mine = lily.host(target, HostOptions::default());
+    let my_code = online(&mine).await;
+
+    let another = Code::from_hash(&[1; 32]);
+    let mut strangers = Vec::new();
+    for offers in [
+        vec![OLD_ALPN.to_vec()],
+        vec![OLD_ALPN.to_vec(), OLD_ALPN_RELAY_ONLY.to_vec(), b"h3".to_vec()],
+        vec![alpn(&id, false, &another)],
+        vec![alpn(&id, false, &my_code)],
+        vec![alpn(&id, true, &code)],
+        vec![b"lilypad/2 ".to_vec()],
+        vec![b"x".to_vec()],
+    ] {
+        let (endpoint, mut host, _) = raw_guest(&server, my_code, QuicTransportConfig::default()).await;
+        host.id = id;
+        let options = ConnectOptions::new().with_additional_alpns(offers[1..].to_vec());
+        let attempt = async { Ok(endpoint.connect_with_opts(host, &offers[0], options).await?.await?) };
+        let attempt = timeout(Duration::from_secs(20), attempt).await.expect("a quick answer");
+        assert!(is_mute(attempt.map(|_: Connection| ())), "{}", String::from_utf8_lossy(&offers[0]));
+        strangers.push(endpoint);
+    }
+
+    // With the code there are some, and quickly.
+    let (endpoint, _guest) = stranger(&server, code, QuicTransportConfig::default()).await;
+    let knows = async |endpoint: &Endpoint| {
+        endpoint.remote_info(id).await.is_some_and(|i| i.addrs().any(|a| a.addr().is_ip()))
+    };
+    let start = Instant::now();
+    while !knows(&endpoint).await {
+        assert!(start.elapsed() < Duration::from_secs(20), "this test sees no addresses at all");
+        sleep(Duration::from_millis(20)).await;
+    }
+    sleep(start.elapsed() + Duration::from_secs(1)).await;
+    for stranger in strangers {
+        assert!(!knows(&stranger).await);
+    }
+    assert!(hosting.peers().is_empty());
+}
+
+/// From the moment the game asks for another code, the old one does not even get through the TLS handshake.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_code_changes_the_lock() {
+    let server = serve(|_| {}).await;
+    let (target, _) = echo().await;
+    let lily = game(&server, "a", "1");
+    let hosting = lily.host(target, HostOptions::default());
+    let old = online(&hosting).await;
+    let (inside, addr) = joined(&lily, old).await;
+    let mut late = Vec::new();
+    for _ in 0..3 {
+        late.push(raw_guest(&server, old, QuicTransportConfig::default()).await);
+    }
+    let mut knock = async || {
+        let (endpoint, host, alpn) = late.pop().unwrap();
+        timeout(Duration::from_secs(20), endpoint.connect(host, &alpn)).await.unwrap().map(drop)
+    };
+    assert!(knock().await.is_ok());
+    hosting.new_code().unwrap();
+    assert!(is_mute(knock().await));
+    let new = online(&hosting).await;
+    // At once: nobody sees a code that does not work.
+    round_trip(joined(&lily, new).await.1, b"new").await;
+    assert!(is_mute(knock().await));
+    round_trip(addr, b"still inside").await;
+    assert!(matches!(inside.status(), JoinStatus::Connected { .. }));
+}
+
+/// What a guest is told whose code has changed after the directory has answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_has_moved_on_looks_like_a_wrong_code() {
+    let server = serve(|_| {}).await;
+    let lily = game(&server, "a", "1");
+    let key = SecretKey::generate();
+    let register = Register::new(&key, "a", "1", false, 0, unix_time()).needs_tag();
+    let r: Registered = serde_json::from_str(&post(&server, REGISTER, &register).await).unwrap();
+    let lock = alpn(&key.public(), false, &Code::from_hash(&[1; 32]));
+    let transport = QuicTransportConfig::default();
+    let (endpoint, _) = raw_endpoint(&server, key, &r.relay.token, transport, &lock).await;
+    timeout(Duration::from_secs(20), endpoint.online()).await.unwrap();
+    let host = endpoint.clone();
+    tokio::spawn(async move {
+        while let Some(incoming) = host.accept().await {
+            assert!(incoming.await.is_err());
+        }
+    });
+    assert_eq!(refused(&lily, r.code).await, Error::CodeNotFound);
+}
+
+/// Only the server with one of the keys, wherever that is in the list.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_pins() {
+    let server = serve(|_| {}).await;
+    let (target, _) = echo().await;
+    let one = server.address("127.0.0.1");
+    let spare = *SecretKey::generate().public().as_bytes();
+    let with = |pins: Vec<[u8; 32]>| {
+        // The way it gets into games.
+        let server = lilypad::ServerAddr { pins, ..one.clone() }.to_string().parse().unwrap();
+        Lilypad::new(Config { server, game: "a".into(), version: "1".into() }).unwrap()
+    };
+    let (home, away) = (with(vec![spare, one.pins[0]]), with(vec![one.pins[0], spare]));
+    let hosting = home.host(target, HostOptions::default());
+    let code = online(&hosting).await;
+    round_trip(joined(&away, code).await.1, b"either").await;
+    round_trip(joined(&game(&server, "a", "1"), code).await.1, b"just one").await;
+    assert_eq!(refused(&with(vec![spare]), code).await, Error::ServerNotTrusted);
+    assert_eq!(refused(&with(vec![spare, [1; 32]]), code).await, Error::ServerNotTrusted);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -553,29 +850,39 @@ async fn relay_only_hosts_hide_everyone() {
     assert!(matches!(joining.status(), JoinStatus::Connected { route: Route::Relayed, .. }));
     assert_eq!(hosting.peers()[0].route, Route::Relayed);
 
-    // Guests from before 0.1.5, who would show their address.
+    // Guests from before 0.1.5, who would show their address, and from before 0.2.0.
     let ask = serde_json::json!({
         "guest": SecretKey::generate().public(), "game": "a", "version": "1", "code": code
     });
-    let answer: Refusal = serde_json::from_str(&post(&server, JOIN, &ask).await).unwrap();
-    assert!(matches!(answer, Refusal::Version { host } if host == NEWER));
+    let mut newer = ask.clone();
+    newer["obeys_relay_only"] = true.into();
+    for ask in [ask, newer] {
+        let answer: Refusal = serde_json::from_str(&post(&server, JOIN, &ask).await).unwrap();
+        assert!(matches!(answer, Refusal::Version { host } if host == NEWER));
+    }
 
-    // Even if the server sends them here, they do not get as far as telling it.
-    let (endpoint, host) = raw_guest(&server, code, QuicTransportConfig::default()).await;
-    let connection = timeout(Duration::from_secs(20), endpoint.connect(host, ALPN)).await.unwrap();
-    assert!(connection.is_err());
+    // Even if the server sends them here, they do not get as far as telling it. Nor do guests with the right code who
+    // have not been told that they have to hide.
+    let (endpoint, host, right) = raw_guest(&server, code, QuicTransportConfig::default()).await;
+    for wrong in [OLD_ALPN, OLD_ALPN_RELAY_ONLY, &alpn(&host.id, false, &code)] {
+        // Every key gets one connection.
+        let (endpoint, host, _) = raw_guest(&server, code, QuicTransportConfig::default()).await;
+        assert!(is_mute(endpoint.connect(host, wrong).await.map(drop)));
+    }
+    timeout(Duration::from_secs(20), endpoint.connect(host, &right)).await.unwrap().unwrap();
 
     drop(hosting);
     timeout(Duration::from_secs(20), joining.ended()).await.unwrap();
     assert_eq!(joining.relay_only(), Some(true), "still known");
 }
 
-/// The other side may be curious: what do guests tell a host who wants to connect directly?
+/// The other side may be curious: what do guests tell a host who wants to connect directly? These hosts are as before
+/// 0.2.0, so this shows as well that new guests get to them.
 #[tokio::test(flavor = "multi_thread")]
 async fn guests_of_relay_only_hosts_have_no_addresses_to_give() {
     let server = serve(|_| {}).await;
     let lily = game(&server, "a", "1");
-    for (relay_only, alpn) in [(false, ALPN), (true, ALPN_RELAY_ONLY)] {
+    for (relay_only, alpn) in [(false, OLD_ALPN), (true, OLD_ALPN_RELAY_ONLY)] {
         let key = SecretKey::generate();
         let register = Register::new(&key, "a", "1", false, 0, unix_time()).relay_only(&key, relay_only);
         let r: Registered = serde_json::from_str(&post(&server, REGISTER, &register).await).unwrap();
@@ -923,7 +1230,11 @@ async fn without_asking_the_router() {
 #[tokio::test(flavor = "multi_thread")]
 async fn silent_strangers_do_not_block_the_door() {
     // All of them have the same address here, and quick computers would run into the limit for one.
-    let server = serve(|c| c.limits.requests.burst = 1000).await;
+    let server = serve(|c| {
+        c.limits.requests.burst = 1000;
+        c.limits.joins.burst = 1000;
+    })
+    .await;
     let (target, _) = echo().await;
     let lily = game(&server, "a", "1");
     let hosting = lily.host(target, HostOptions::default());
@@ -937,11 +1248,11 @@ async fn silent_strangers_do_not_block_the_door() {
     let mut knocking = tokio::task::JoinSet::new();
     let (tell, mut said) = tokio::sync::mpsc::unbounded_channel();
     for n in 0..76 {
-        let (endpoint, host) = silent[n.min(35)].clone();
+        let (endpoint, host, alpn) = silent[n.min(35)].clone();
         let tell = tell.clone();
         knocking.spawn(async move {
             loop {
-                let connection = endpoint.connect(host.clone(), ALPN).await;
+                let connection = endpoint.connect(host.clone(), &alpn).await;
                 let _ = tell.send(());
                 match connection {
                     Ok(c) => drop(c.closed().await),
@@ -1003,17 +1314,15 @@ async fn guests_come_in_while_the_directory_is_slow() {
     stall.send_replace(true);
     hosting.new_code().unwrap();
     assert_eq!(hosting.status(), HostStatus::Starting);
-    // Even those with a wrong code get an answer.
+    // Even those with a wrong code get an answer, which is that there is none at the moment.
     let id = hosting.host_id().unwrap();
     let mine = game(&server, "a", "1");
     let other = mine.host(target, HostOptions::default());
-    let (endpoint, mut host) = raw_guest(&server, online(&other).await, QuicTransportConfig::default()).await;
+    let (endpoint, mut host, alpn) =
+        raw_guest(&server, online(&other).await, QuicTransportConfig::default()).await;
     host.id = iroh::EndpointId::from_bytes(id.as_bytes()).unwrap();
-    let connection = timeout(Duration::from_secs(20), endpoint.connect(host, ALPN)).await.unwrap().unwrap();
-    let (mut send, _recv) = connection.open_bi().await.unwrap();
-    send.write_all(b"{}").await.unwrap();
-    send.finish().unwrap();
-    timeout(Duration::from_secs(20), connection.closed()).await.unwrap();
+    let attempt = timeout(Duration::from_secs(3), endpoint.connect(host, &alpn)).await.expect("at once");
+    assert!(is_mute(attempt.map(drop)));
     assert_eq!(hosting.status(), HostStatus::Starting, "the registration is still on its way");
     stall.send_replace(false);
     round_trip(joined(&mine, online(&hosting).await).await.1, b"back").await;
@@ -1162,7 +1471,10 @@ async fn status_without_tls() {
     let version = env!("CARGO_PKG_VERSION");
     let body = text.split_once("\r\n\r\n").unwrap().1;
     let body: serde_json::Value = serde_json::from_str(body).unwrap();
-    assert_eq!(body, serde_json::json!({"service": "lilypad", "status": "ok", "version": version}));
+    assert_eq!(
+        body,
+        serde_json::json!({"service": "lilypad", "status": "ok", "full": false, "version": version})
+    );
     assert!(get("/healthz").await.starts_with("HTTP/1.0 200"));
     // Nothing else without TLS.
     assert!(get("/relay").await.starts_with("HTTP/1.0 400"));
@@ -1180,15 +1492,127 @@ async fn behind_a_proxy() {
         c.limits.requests = requests;
     })
     .await;
-    assert_eq!(server.address("lily.example.net").pin, None);
+    assert!(server.address("lily.example.net").pins.is_empty());
     let ask = |via: &str| {
         http(server.local_addr(), format!("GET /status HTTP/1.0\r\nX-Forwarded-For: {via}\r\n\r\n"))
     };
     assert!(ask("192.0.2.1").await.starts_with("HTTP/1.0 200"));
     assert!(ask("198.51.100.1, 192.0.2.1").await.starts_with("HTTP/1.0 200"));
     assert!(ask("198.51.100.2, 192.0.2.1").await.starts_with("HTTP/1.0 429"));
+    // A proxy may add a line of its own instead.
+    let two = "198.51.100.3\r\nX-Forwarded-For: 198.51.100.4, 192.0.2.1";
+    assert!(ask(two).await.starts_with("HTTP/1.0 429"));
     assert!(ask("192.0.2.2").await.starts_with("HTTP/1.0 200"));
     assert!(http(server.local_addr(), "GET /ping HTTP/1.0\r\n\r\n".into()).await.starts_with("HTTP/1.0 200"));
+}
+
+/// Being full keeps newcomers out, and nothing else: no monitor should restart the server for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn full_is_not_broken() {
+    let server = serve(|c| c.limits.hosts = 1).await;
+    let (target, _) = echo().await;
+    let lily = game(&server, "a", "1");
+    let hosting = lily.host(target, HostOptions::default());
+    let code = online(&hosting).await;
+    let text = http(server.local_addr(), "GET /status HTTP/1.0\r\n\r\n".into()).await;
+    assert!(text.starts_with("HTTP/1.0 200"), "{text}");
+    assert!(text.contains(r#""full":true"#) && text.contains(r#""status":"ok""#), "{text}");
+    round_trip(joined(&lily, code).await.1, b"hello").await;
+}
+
+/// The relay takes no more connections than its budget has room for, however many there may be otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_budget_is_for_few() {
+    let server = serve(|c| c.budget.total = 2 * 1024).await;
+    let (target, _) = echo().await;
+    let lily = game(&server, "a", "1");
+    let hosts = [(); 2].map(|()| lily.host(target, HostOptions::default()));
+    for hosting in &hosts {
+        online(hosting).await;
+    }
+    let text = http(server.local_addr(), "GET /status HTTP/1.0\r\n\r\n".into()).await;
+    assert!(text.starts_with("HTTP/1.0 200") && text.contains(r#""full":true"#), "{text}");
+
+    let key = SecretKey::generate();
+    let register = Register::new(&key, "a", "1", false, 0, unix_time());
+    let r: Registered = serde_json::from_str(&post(&server, REGISTER, &register).await).unwrap();
+    let transport = QuicTransportConfig::default();
+    let (endpoint, _) = raw_endpoint(&server, key, &r.relay.token, transport, b"none").await;
+    let mut relay = endpoint.home_relay_status();
+    until("a refusal", || {
+        let relay = iroh::Watcher::get(&mut relay);
+        assert!(!relay.iter().any(|r| r.is_connected()));
+        relay.iter().any(|r| r.auth_denied_reason() == Some("full"))
+    })
+    .await;
+    // There is room when somebody leaves.
+    drop(hosts);
+    timeout(Duration::from_secs(30), endpoint.online()).await.unwrap();
+}
+
+/// Without TLS there is an answer, and then the connection is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_connections_do_not_stay() {
+    let server = serve(|_| {}).await;
+    let request = "GET /status HTTP/1.1\r\nHost: a\r\n\r\n";
+    let text = http(server.local_addr(), request.repeat(2)).await;
+    assert_eq!(text.matches("HTTP/1.1 200").count(), 1, "{text}");
+    // Nor do those that never finish a request.
+    let start = Instant::now();
+    let mut tcp = TcpStream::connect(server.local_addr()).await.unwrap();
+    tcp.write_all(b"GET /status").await.unwrap();
+    let _ = timeout(Duration::from_secs(20), tcp.read_to_end(&mut Vec::new())).await.expect("in time");
+    assert!(start.elapsed() > Duration::from_secs(5));
+}
+
+/// Whoever asks for the relay and then says nothing still takes a place, until the server has had enough.
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_handshakes_are_counted() {
+    let server = serve(|c| {
+        c.tls = lilypad_server::Tls::BehindProxy;
+        c.connections = 2;
+    })
+    .await;
+    let addr = server.local_addr();
+    let request = "GET /relay HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+        Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+        Sec-WebSocket-Protocol: iroh-relay-v1, iroh-relay-v2\r\n\r\n";
+    let mut open = Vec::new();
+    for _ in 0..2 {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = [0; 12];
+        tcp.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 101");
+        open.push(tcp);
+    }
+    sleep(Duration::from_millis(500)).await;
+    let answers = async || {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        let mut text = String::new();
+        let _ = tcp.write_all(b"GET /ping HTTP/1.0\r\n\r\n").await;
+        let _ = tcp.read_to_string(&mut text).await;
+        text.starts_with("HTTP/1.0 200")
+    };
+    assert!(!answers().await, "no place left");
+    let start = Instant::now();
+    while !answers().await {
+        assert!(start.elapsed() < Duration::from_secs(20), "still taken");
+        sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Behind a proxy TCP may be for this computer only, but UDP comes from outside.
+#[tokio::test(flavor = "multi_thread")]
+async fn udp_has_an_address_of_its_own() {
+    let elsewhere = Ipv4Addr::new(127, 0, 0, 2);
+    if std::net::UdpSocket::bind((elsewhere, 0)).is_err() {
+        return;
+    }
+    let server = serve(|c| c.udp_bind = Some(elsewhere.into())).await;
+    let port = server.local_addr().port();
+    assert!(std::net::UdpSocket::bind((LOCAL, port)).is_ok());
+    assert!(std::net::UdpSocket::bind((elsewhere, port)).is_err());
 }
 
 /// Works beside a game that uses rustls its own way, and leaves the process default alone.
