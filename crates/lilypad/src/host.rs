@@ -2,7 +2,7 @@ use crate::{
     Error, HostId, Peer, PeerId, PeerTable,
     net::Directory,
     tunnel::pump,
-    wire::{Code, HEARTBEAT, Registered, alpn},
+    wire::{Code, HEARTBEAT, Registered, alpn, alpn_for_nobody},
 };
 use iroh::{
     Endpoint, EndpointId, SecretKey, Watcher,
@@ -125,8 +125,22 @@ struct Shown {
     open: bool,
 }
 
+/// Lets only those through the TLS handshake who know the code: right after it iroh tells them our addresses.
+struct Door {
+    endpoint: Endpoint,
+    relay_only: bool,
+}
+
+impl Door {
+    fn alpn(&self, code: Option<Code>) -> Vec<u8> {
+        code.map_or_else(alpn_for_nobody, |c| alpn(&self.endpoint.id(), self.relay_only, &c))
+    }
+}
+
 struct State {
     shown: watch::Sender<Shown>,
+    /// There while the endpoint is. Taken last.
+    door: Mutex<Option<Door>>,
     renew: Notify,
     /// Taken before `shown` where both are needed.
     guests: Mutex<HashMap<usize, Seat>>,
@@ -136,10 +150,28 @@ impl State {
     fn new() -> State {
         let shown =
             Shown { id: None, code: None, status: HostStatus::Starting, round: 0, renews: None, open: true };
-        State { shown: watch::Sender::new(shown), renew: Notify::new(), guests: Mutex::default() }
+        State {
+            shown: watch::Sender::new(shown),
+            door: Mutex::default(),
+            renew: Notify::new(),
+            guests: Mutex::default(),
+        }
     }
     fn guests(&self) -> MutexGuard<'_, HashMap<usize, Seat>> {
         self.guests.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn door(&self) -> MutexGuard<'_, Option<Door>> {
+        self.door.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// The only way to change the code: nobody sees one that does not open the door, and the one before is void at
+    /// once. Those who are inside stay.
+    fn set_code(&self, shown: &mut Shown, code: Option<Code>) {
+        if shown.code != code
+            && let Some(door) = &*self.door()
+        {
+            door.endpoint.set_alpns(vec![door.alpn(code)]);
+        }
+        shown.code = code;
     }
     fn round(&self) -> u64 {
         self.shown.borrow().round
@@ -154,6 +186,8 @@ impl State {
         impl Drop for Last {
             fn drop(&mut self) {
                 self.0.show(HostStatus::Failed(self.1.clone()));
+                let door = self.0.door().take();
+                drop(door);
             }
         }
         let mut last = Last(self, Error::Local("hosting has stopped".into()));
@@ -419,9 +453,10 @@ impl Hosting {
             (_, None) => return Ok(()),
             (_, Some(true)) => {}
         }
-        self.state
-            .shown
-            .send_modify(|s| (s.round, s.code, s.status) = (s.round + 1, None, HostStatus::Starting));
+        self.state.shown.send_modify(|s| {
+            self.state.set_code(s, None);
+            (s.round, s.status) = (s.round + 1, HostStatus::Starting);
+        });
         self.state.renew.notify_one();
         Ok(())
     }
@@ -510,8 +545,9 @@ impl Host {
         };
 
         let relay_only = self.options.relay_only;
-        let endpoint =
-            self.directory.endpoint(key.clone(), &first.relay, relay_only, alpn(relay_only)).await?;
+        let endpoint = self.directory.endpoint(key.clone(), &first.relay, relay_only).await?;
+        // No code has been shown yet, so the door is closed.
+        *state.door() = Some(Door { endpoint: endpoint.clone(), relay_only });
         let mut relay = endpoint.home_relay_status();
         let connected = |relay: &[iroh::endpoint::RelayStatus]| relay.iter().any(|r| r.is_connected());
         let mut linked = connected(&relay.get());
@@ -537,7 +573,8 @@ impl Host {
                 Ok(code) if linked => {
                     state.shown.send_modify(|s| {
                         if s.round == registered.0 {
-                            (s.code, s.status) = (Some(*code), HostStatus::Online);
+                            state.set_code(s, Some(*code));
+                            s.status = HostStatus::Online;
                         }
                     });
                     linked_by = None;

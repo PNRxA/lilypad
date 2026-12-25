@@ -216,7 +216,9 @@ impl Directory {
         round: u64,
         relay_only: bool,
     ) -> Result<Registered, Error> {
-        let request = |time| Register::new(key, game, version, keep, round, time).relay_only(key, relay_only);
+        let request = |time| {
+            Register::new(key, game, version, keep, round, time).relay_only(key, relay_only).needs_tag()
+        };
         self.ask_signed(REGISTER, request).await
     }
 
@@ -236,13 +238,12 @@ impl Directory {
         Ok(Arc::new(RelayConfig::new(url, Some(quic)).with_auth_token(&admission.token)))
     }
 
-    /// An endpoint that knows no server but ours. Hosts are found with this `alpn`.
+    /// An endpoint that knows no server but ours. Nobody can connect to it yet.
     pub async fn endpoint(
         &self,
         key: SecretKey,
         admission: &Admission,
         relay_only: bool,
-        alpn: &[u8],
     ) -> Result<Endpoint, Error> {
         // Bounds what a slow game makes us buffer, per guest: 2 MiB each way.
         let quic = QuicTransportConfig::builder()
@@ -259,7 +260,7 @@ impl Directory {
         let mut builder = Endpoint::builder(presets::Empty)
             .crypto_provider(provider())
             .secret_key(key)
-            .alpns(vec![alpn.to_vec()])
+            .alpns(vec![alpn_for_nobody()])
             .relay_mode(RelayMode::Custom(RelayMap::from_iter([self.relay(admission)?])))
             .ca_tls_config(trust(&self.addr, Some(*admission.udp_key.as_bytes())))
             .dns_resolver(DnsResolver::custom(SystemDns))

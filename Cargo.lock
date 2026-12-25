@@ -1672,6 +1672,7 @@ dependencies = [
 name = "lilypad"
 version = "0.1.6"
 dependencies = [
+ "blake3",
  "data-encoding",
  "iroh",
  "iroh-relay",

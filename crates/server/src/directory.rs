@@ -75,6 +75,8 @@ struct Host {
     round: u64,
     /// Told by the host with every registration, so it is known again when the host is.
     relay_only: bool,
+    /// Likewise.
+    needs_tag: bool,
     ip: IpAddr,
     seen: Instant,
 }
@@ -200,7 +202,7 @@ impl Directory {
         if let Some((&code, h)) = known {
             if h.round == r.round {
                 (h.version, h.ip, h.seen) = (r.version, ip, Instant::now());
-                h.relay_only = r.relay_only;
+                (h.relay_only, h.needs_tag) = (r.relay_only, r.needs_tag);
                 if r.keep {
                     self.keep(code, r.host);
                 }
@@ -230,8 +232,8 @@ impl Directory {
             }
             tracing::info!(game = r.game, hosts = hosts.len() + 1, "host {} is online", r.host.fmt_short());
             let (id, game, version, round) = (r.host, r.game, r.version, r.round);
-            let (relay_only, seen) = (r.relay_only, Instant::now());
-            hosts.insert(code, Host { id, game, version, round, relay_only, ip, seen });
+            let (relay_only, needs_tag, seen) = (r.relay_only, r.needs_tag, Instant::now());
+            hosts.insert(code, Host { id, game, version, round, relay_only, needs_tag, ip, seen });
             if r.keep {
                 self.keep(code, r.host);
             }
@@ -264,6 +266,8 @@ impl Directory {
             Some(h) if h.version != j.version => Err(Refusal::Version { host: h.version.clone() }),
             // They would show their address to the host.
             Some(h) if h.relay_only && !j.obeys_relay_only => Err(Refusal::Version { host: NEWER.into() }),
+            // The host would not even say why it refuses them.
+            Some(h) if h.needs_tag && !j.knows_tag => Err(Refusal::Version { host: NEWER.into() }),
             Some(h) => Ok((h.id, h.relay_only)),
             None => Err(Refusal::NotFound),
         };
@@ -325,7 +329,14 @@ mod tests {
     }
     fn join(code: Code, game: &str, version: &str) -> Join {
         let guest = SecretKey::from_bytes(&[9; 32]).public();
-        Join { guest, code, game: game.into(), version: version.into(), obeys_relay_only: false }
+        Join {
+            guest,
+            code,
+            game: game.into(),
+            version: version.into(),
+            obeys_relay_only: false,
+            knows_tag: false,
+        }
     }
 
     #[test]
@@ -368,7 +379,16 @@ mod tests {
         // Live: the holder stays, even if its code is not held for later.
         let host = |id| {
             let seen = Instant::now();
-            Host { id, game: "a".into(), version: "1".into(), round: 0, relay_only: false, ip: ip(1), seen }
+            Host {
+                id,
+                game: "a".into(),
+                version: "1".into(),
+                round: 0,
+                relay_only: false,
+                needs_tag: false,
+                ip: ip(1),
+                seen,
+            }
         };
         lock(&d.hosts).insert(contested, host(first.public()));
         let other = register(&d, &second, true);
@@ -438,6 +458,28 @@ mod tests {
             assert!(matches!(ask(&d, code, "1", false), Err(Refusal::Version { host }) if host == NEWER));
             assert!(matches!(ask(&d, code, "2", false), Err(Refusal::Version { host }) if host == "1"));
         }
+    }
+
+    #[test]
+    fn hosts_that_need_a_tag_are_for_guests_who_know() {
+        let host = SecretKey::generate();
+        let register = |d: &Directory, needs_tag| {
+            let r = Register::new(&host, "a", "1", false, 0, unix_time());
+            d.register(if needs_tag { r.needs_tag() } else { r }, ip(1)).ok().unwrap().code
+        };
+        let misses = Rate { burst: 2, every: Duration::from_secs(3600) };
+        let d = directory(Limits { misses, ..Default::default() });
+        let ask = |code, version, knows_tag| d.join(Join { knows_tag, ..join(code, "a", version) }, ip(2));
+        let code = register(&d, false);
+        assert!(ask(code, "1", false).is_ok() && ask(code, "1", true).is_ok());
+        assert_eq!(register(&d, true), code);
+        assert!(ask(code, "1", true).is_ok());
+        assert!(matches!(ask(code, "1", false), Err(Refusal::Version { host }) if host == NEWER));
+        assert!(matches!(ask(code, "2", false), Err(Refusal::Version { host }) if host == "1"));
+        assert!(matches!(ask(code, "1", true), Err(Refusal::TooMany)), "both were misses");
+        // An older version of the game has taken its place.
+        assert_eq!(register(&d, false), code);
+        assert!(d.join(join(code, "a", "1"), ip(3)).is_ok());
     }
 
     #[test]

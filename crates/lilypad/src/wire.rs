@@ -17,14 +17,36 @@ pub const MAX_BODY: usize = 4096;
 pub const HEARTBEAT: Duration = Duration::from_secs(20);
 pub const FORGET: Duration = Duration::from_secs(70);
 
-/// The game protocol between host and guest.
-pub const ALPN: &[u8] = b"lilypad/1";
-/// The same if the host is relay only, for guests who are, too. Whoever does not know that they have to be cannot
-/// connect at all, whatever the server told them, and so does not give away their addresses.
-pub const ALPN_RELAY_ONLY: &[u8] = b"lilypad/1 relay only";
+/// What hosts before 0.2.0 speak. Whoever knew their key got their addresses, without any code.
+pub const OLD_ALPN: &[u8] = b"lilypad/1";
+/// The same if such a host is relay only.
+pub const OLD_ALPN_RELAY_ONLY: &[u8] = b"lilypad/1 relay only";
 
-pub fn alpn(relay_only: bool) -> &'static [u8] {
-    if relay_only { ALPN_RELAY_ONLY } else { ALPN }
+pub fn old_alpn(relay_only: bool) -> &'static [u8] {
+    if relay_only { OLD_ALPN_RELAY_ONLY } else { OLD_ALPN }
+}
+
+/// The game protocol between host and guest, since 0.2.0. Iroh tells the other side its addresses as soon as TLS is
+/// done, so whoever may not have them has to fail before. This takes the right code, and knowing whether the host is
+/// relay only: a guest who has not been told would give away their own.
+pub fn alpn(host: &EndpointId, relay_only: bool, code: &Code) -> Vec<u8> {
+    let mut hash = blake3::Hasher::new_derive_key("lilypad 2026 guest knows the code");
+    hash.update(host.as_bytes()).update(&[relay_only.into()]).update(&code.0);
+    protocol(&hash)
+}
+
+/// While there is no code. Not an empty list, with which TLS lets in those who do not name a protocol.
+pub fn alpn_for_nobody() -> Vec<u8> {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&SecretKey::generate().to_bytes());
+    protocol(&hash)
+}
+
+/// About as long as a protocol's name may be. Somebody can offer as many as fit into 64 KiB, and each is a guess.
+fn protocol(hash: &blake3::Hasher) -> Vec<u8> {
+    let mut tag = [0; 122];
+    hash.finalize_xof().fill(&mut tag);
+    format!("lilypad/2 {}", HEXLOWER.encode(&tag)).into_bytes()
 }
 
 /// Most pins in an address.
@@ -194,6 +216,11 @@ pub struct Register {
     /// servers take the signature for a wrong one and refuse, so the host cannot go online there by mistake.
     #[serde(default, skip_serializing_if = "is_false")]
     pub relay_only: bool,
+    /// The host lets in only those who know about [`alpn`]. Since 0.2.0. Not signed, as older servers would take the
+    /// signature for a wrong one, and this host can do without them. Whoever changes it only changes what older guests
+    /// are told: they do not get in either way.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub needs_tag: bool,
     /// The server's clock, in seconds. Hosts learn it from [`Refusal::Clock`].
     pub time: u64,
     pub sig: String,
@@ -224,6 +251,10 @@ pub struct Join {
     /// This guest obeys [`Found::relay_only`]. Those before 0.1.5 do not say so, and do not get to such hosts.
     #[serde(default)]
     pub obeys_relay_only: bool,
+    /// This guest knows about [`alpn`]. Those before 0.2.0 do not say so, and are told to update instead of failing
+    /// at hosts with [`Register::needs_tag`].
+    #[serde(default)]
+    pub knows_tag: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -255,7 +286,8 @@ pub struct Admission {
     pub udp_key: EndpointId,
 }
 
-/// What guests from before 0.1.5 get as the version of a host that is relay only. They show it to the player as
+/// What guests from before 0.1.5 get as the version of a host that is relay only, and those from before 0.2.0 as that
+/// of any newer host. They show it to the player as
 /// "Your friend's game has a different version (...). Both of you need the same one."
 pub const NEWER: &str = "newer, please update yours";
 
@@ -279,13 +311,16 @@ pub enum Refusal {
 impl Register {
     pub fn new(key: &SecretKey, game: &str, version: &str, keep: bool, round: u64, time: u64) -> Self {
         let (host, game, version) = (key.public(), game.to_string(), version.to_string());
-        let register =
-            Register { host, game, version, keep, round, relay_only: false, time, sig: String::new() };
-        register.signed(key)
+        let (relay_only, needs_tag, sig) = (false, false, String::new());
+        Register { host, game, version, keep, round, relay_only, needs_tag, time, sig }.signed(key)
     }
     pub fn relay_only(mut self, key: &SecretKey, relay_only: bool) -> Self {
         self.relay_only = relay_only;
         self.signed(key)
+    }
+    pub fn needs_tag(mut self) -> Self {
+        self.needs_tag = true;
+        self
     }
     fn signed(mut self, key: &SecretKey) -> Self {
         self.sig = sign(key, &self.message());
@@ -399,7 +434,7 @@ mod tests {
         let old = format!("lilypad/1 register\n{}\na\n1\ntrue\n5", key.public());
         assert_eq!(r.sig, sign(&key, &old));
         let text = serde_json::to_string(&r).unwrap();
-        assert!(!text.contains("round") && !text.contains("relay_only"));
+        assert!(!text.contains("round") && !text.contains("relay_only") && !text.contains("needs_tag"));
         assert!(serde_json::from_str::<Register>(&text).unwrap().is_genuine());
         let relay = Admission { token: "t".into(), udp_port: 1, udp_key: key.public() };
         let relay = serde_json::to_value(relay).unwrap();
@@ -411,13 +446,41 @@ mod tests {
         assert_eq!(serde_json::to_value(found).unwrap(), answer);
         let ask =
             serde_json::json!({"guest": key.public(), "game": "a", "version": "1", "code": "0000-0000"});
-        assert!(!serde_json::from_value::<Join>(ask).unwrap().obeys_relay_only);
+        let ask: Join = serde_json::from_value(ask).unwrap();
+        assert!(!ask.obeys_relay_only && !ask.knows_tag);
 
         // Servers before 0.1.5 do not see the new part, and must not accept the rest.
         let r = Register::new(&key, "a", "1", true, 0, 5).relay_only(&key, true);
         assert!(r.is_genuine());
         assert!(!verify(&key.public(), &old, &r.sig));
         assert_eq!(shorten(NEWER), NEWER);
+
+        // Servers before 0.2.0 do not see this one either, and do accept the rest.
+        let r = Register::new(&key, "a", "1", true, 0, 5).needs_tag();
+        assert!(r.is_genuine() && verify(&key.public(), &old, &r.sig));
+        assert!(serde_json::from_str::<Register>(&serde_json::to_string(&r).unwrap()).unwrap().needs_tag);
+    }
+
+    #[test]
+    fn tags_name_the_host_and_the_code() {
+        let host = |n| SecretKey::from_bytes(&[n; 32]).public();
+        let code = |n| Code::from_hash(&[n; 32]);
+        let tags = [
+            alpn(&host(1), false, &code(1)),
+            alpn(&host(1), true, &code(1)),
+            alpn(&host(1), false, &code(2)),
+            alpn(&host(2), false, &code(1)),
+            alpn_for_nobody(),
+            alpn_for_nobody(),
+        ];
+        assert_eq!(tags.iter().collect::<std::collections::HashSet<_>>().len(), tags.len());
+        assert!(tags.iter().all(|t| t.len() == 254 && t.starts_with(b"lilypad/2 ")));
+        // Other versions have to come to the same.
+        assert_eq!(tags[0], alpn(&host(1), false, &code(1).to_string().to_lowercase().parse().unwrap()));
+        assert_eq!(
+            String::from_utf8_lossy(&tags[0][..74]),
+            "lilypad/2 9c557b4ec957d5ad4d4ebd96cf24086e091d865f292779fa0eb3a8474f575f22"
+        );
     }
 
     #[test]
