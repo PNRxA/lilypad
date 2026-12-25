@@ -19,7 +19,7 @@ pub fn listen(addr: SocketAddr, mut tls: rustls::ServerConfig, slots: Slots) -> 
         .max_idle_timeout(Some(Duration::from_secs(60).try_into()?))
         .send_observed_address_reports(true);
     config.transport_config(Arc::new(transport));
-    let endpoint = Endpoint::server(config, addr)?;
+    let endpoint = crate::bind(addr, |addr| Endpoint::server(config.clone(), addr))?;
     tokio::spawn(answer(endpoint.clone(), slots));
     Ok(endpoint)
 }

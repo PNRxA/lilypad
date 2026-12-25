@@ -31,13 +31,14 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     convert::Infallible,
+    io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering::Relaxed},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -51,6 +52,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// Hosts report more often than this, and may keep their connection.
 const IDLE: Duration = Duration::from_secs(45);
 const CHECK: Duration = Duration::from_secs(30);
+const SUMMARY: Duration = Duration::from_secs(600);
 
 /// What the TCP port speaks.
 #[derive(Clone, Debug)]
@@ -66,6 +68,8 @@ pub enum Tls {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub bind: SocketAddr,
+    /// Where to listen for UDP if it is not the same address. The port is.
+    pub udp_bind: Option<IpAddr>,
     pub key: SecretKey,
     pub tls: Tls,
     /// The UDP port as seen from outside, if it is another one.
@@ -74,7 +78,8 @@ pub struct Config {
     pub codes: Option<PathBuf>,
     pub limits: Limits,
     pub budget: Budget,
-    /// Open connections in total and per address, for TCP and UDP each.
+    /// Open connections in total and per address, for TCP, relay and UDP each. A network may have a few times as
+    /// many as an address, and the relay no more in total than its budget has room for.
     pub connections: usize,
     pub connections_per_ip: usize,
 }
@@ -83,6 +88,7 @@ impl Config {
     pub fn new(bind: SocketAddr, key: SecretKey) -> Config {
         Config {
             bind,
+            udp_bind: None,
             key,
             tls: Tls::Pinned,
             public_udp_port: None,
@@ -103,6 +109,7 @@ struct Shared {
     relay: Relay,
     acceptor: Option<TlsAcceptor>,
     slots: Slots,
+    udp: Slots,
     /// 0 is fine.
     state: AtomicU8,
 }
@@ -118,10 +125,10 @@ pub struct Server {
 }
 
 /// Prefers IPv6 sockets that take IPv4 as well. Without IPv6 (common in containers) it is IPv4 only.
-fn bind(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
-    std::net::TcpListener::bind(addr).or_else(|e| match addr.ip() {
+fn bind<T>(addr: SocketAddr, listen: impl Fn(SocketAddr) -> io::Result<T>) -> io::Result<T> {
+    listen(addr).or_else(|e| match addr.ip() {
         IpAddr::V6(ip) if ip.is_unspecified() => {
-            std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, addr.port())).map_err(|_| e)
+            listen((Ipv4Addr::UNSPECIFIED, addr.port()).into()).map_err(|_| e)
         }
         _ => Err(e),
     })
@@ -164,16 +171,18 @@ impl Server {
             }
             Tls::BehindProxy => None,
         };
-        let listener =
-            bind(config.bind).with_context(|| format!("cannot listen on {} (TCP)", config.bind))?;
+        let listener = bind(config.bind, std::net::TcpListener::bind)
+            .with_context(|| format!("cannot listen on {} (TCP)", config.bind))?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let listener = TcpListener::from_std(listener)?;
         let slots = || Slots::new(config.connections, config.connections_per_ip);
         let relayed =
             Slots::new(config.connections.min(config.budget.connections()), config.connections_per_ip);
-        let discovery = discovery::listen(addr, own, slots())
-            .with_context(|| format!("cannot listen on {addr} (UDP)"))?;
+        let udp_addr = SocketAddr::new(config.udp_bind.unwrap_or(addr.ip()), addr.port());
+        let udp = slots();
+        let discovery = discovery::listen(udp_addr, own, udp.clone())
+            .with_context(|| format!("cannot listen on {udp_addr} (UDP)"))?;
 
         let udp_port = config.public_udp_port.unwrap_or(addr.port());
         let directory = Arc::new(Directory::new(&config.key, config.limits, udp_port, config.codes)?);
@@ -186,6 +195,7 @@ impl Server {
                 Tls::BehindProxy => Slots::new(config.connections, config.connections),
                 _ => slots(),
             },
+            udp,
             state: AtomicU8::new(0),
         });
         let (stop, tasks) = (CancellationToken::new(), TaskTracker::new());
@@ -279,6 +289,7 @@ impl Shared {
 
     /// Removes silent hosts and looks at whether the relay works.
     async fn look_after(&self) {
+        let mut told = Instant::now();
         loop {
             self.directory.sweep();
             self.save();
@@ -287,21 +298,38 @@ impl Shared {
                     tracing::warn!("self-check: {e:#}");
                     DEGRADED
                 }
-                Ok(())
-                    if self.directory.is_full() || self.slots.is_full() || self.relay.doorman.is_full() =>
-                {
-                    tracing::warn!("full: no room for more games or connections");
-                    DEGRADED
-                }
                 Ok(()) => 0,
             };
+            if self.is_full() {
+                tracing::warn!("full: no room for more games or connections");
+            }
             // Unless it says that we are closing.
             for old in [0, DEGRADED] {
                 let _ = self.state.compare_exchange(old, state, Relaxed, Relaxed);
             }
-            tracing::debug!(hosts = self.directory.count(), relayed = self.relay.doorman.count(), "alive");
+            if told.elapsed() >= SUMMARY {
+                told = Instant::now();
+                self.sum_up();
+            }
             tokio::time::sleep(CHECK).await;
         }
+    }
+
+    /// Those who are here do not suffer from it, so it is no reason to restart the server or to call it broken.
+    fn is_full(&self) -> bool {
+        self.directory.is_full() || self.slots.is_full() || self.relay.doorman.is_full() || self.udp.is_full()
+    }
+
+    fn sum_up(&self) {
+        tracing::info!(
+            hosts = self.directory.count(),
+            kept_codes = self.directory.count_kept(),
+            tcp = self.slots.count(),
+            relayed = self.relay.doorman.count(),
+            udp = self.udp.count(),
+            relay_kbit_each = self.relay.limit() / 125,
+            "alive"
+        );
     }
 
     fn save(&self) {
@@ -310,8 +338,9 @@ impl Shared {
         }
     }
 
-    /// The relay counts its connections itself; they leave here when they have become websockets.
-    async fn serve(self: Arc<Self>, tcp: TcpStream, from: IpAddr, _slot: Slot) {
+    /// The relay counts its connections itself; they leave here when it has let them in.
+    async fn serve(self: Arc<Self>, tcp: TcpStream, from: IpAddr, slot: Slot) {
+        let slot = Arc::new(slot);
         let _ = tcp.set_nodelay(true);
         let mut first = [0];
         if !matches!(timeout(PATIENCE, tcp.peek(&mut first)).await, Ok(Ok(1))) {
@@ -327,12 +356,14 @@ impl Shared {
             None => (MaybeTlsStream::Plain(tcp), true),
         };
         let service = service_fn(move |request| {
-            let this = self.clone();
-            async move { Ok::<_, Infallible>(this.respond(request, from, open).await) }
+            let (this, slot) = (self.clone(), slot.clone());
+            async move { Ok::<_, Infallible>(this.respond(request, from, open, slot).await) }
         });
         let _ = hyper::server::conn::http1::Builder::new()
             .timer(TokioTimer::new())
-            .header_read_timeout(IDLE)
+            // Without TLS there is one question to ask, and no reason to stay.
+            .header_read_timeout(if open { IDLE } else { PATIENCE })
+            .keep_alive(open)
             .max_buf_size(16 * 1024)
             .serve_connection(TokioIo::new(stream), service)
             .with_upgrades()
@@ -340,9 +371,16 @@ impl Shared {
     }
 
     /// `open` is false for requests without TLS where there should be some.
-    async fn respond(&self, mut request: Request<Incoming>, from: IpAddr, open: bool) -> Response<BytesBody> {
-        // The last one is who the proxy saw; everything before is hearsay.
-        let from = match (&self.acceptor, request.headers().get("x-forwarded-for")) {
+    async fn respond(
+        &self,
+        mut request: Request<Incoming>,
+        from: IpAddr,
+        open: bool,
+        slot: Arc<Slot>,
+    ) -> Response<BytesBody> {
+        // The last one is who the proxy saw; everything before is hearsay, also in lines of its own.
+        let via = request.headers().get_all("x-forwarded-for").iter().next_back();
+        let from = match (&self.acceptor, via) {
             (None, Some(via)) => {
                 let last = via.to_str().ok().and_then(|v| v.rsplit(',').next()?.trim().parse().ok());
                 last.unwrap_or(from)
@@ -361,7 +399,13 @@ impl Shared {
                     _ => (StatusCode::SERVICE_UNAVAILABLE, "degraded"),
                 };
                 let version = env!("CARGO_PKG_VERSION");
-                answer(code, &serde_json::json!({"service": "lilypad", "status": status, "version": version}))
+                let full = self.is_full();
+                answer(
+                    code,
+                    &serde_json::json!({
+                        "service": "lilypad", "status": status, "full": full, "version": version
+                    }),
+                )
             }
             _ if !open => refuse(Refusal::Invalid),
             (&Method::POST, REGISTER) => handle(request, |r| self.directory.register(r, from)).await,
@@ -372,6 +416,8 @@ impl Shared {
             (&Method::GET, "/relay") => {
                 let Ok(ip) = from.to_string().parse() else { return refuse(Refusal::Invalid) };
                 request.headers_mut().insert(relay::FROM, ip);
+                // iroh drops the request when its handshake is over, one way or the other.
+                request.extensions_mut().insert(slot);
                 let service = self.relay.service.clone();
                 let relay = RelayServiceWithNotify::with_timeout(service, Default::default(), PATIENCE);
                 let response = hyper::service::Service::call(&relay, request).await;

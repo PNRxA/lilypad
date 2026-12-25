@@ -923,7 +923,11 @@ async fn without_asking_the_router() {
 #[tokio::test(flavor = "multi_thread")]
 async fn silent_strangers_do_not_block_the_door() {
     // All of them have the same address here, and quick computers would run into the limit for one.
-    let server = serve(|c| c.limits.requests.burst = 1000).await;
+    let server = serve(|c| {
+        c.limits.requests.burst = 1000;
+        c.limits.joins.burst = 1000;
+    })
+    .await;
     let (target, _) = echo().await;
     let lily = game(&server, "a", "1");
     let hosting = lily.host(target, HostOptions::default());
@@ -1162,7 +1166,10 @@ async fn status_without_tls() {
     let version = env!("CARGO_PKG_VERSION");
     let body = text.split_once("\r\n\r\n").unwrap().1;
     let body: serde_json::Value = serde_json::from_str(body).unwrap();
-    assert_eq!(body, serde_json::json!({"service": "lilypad", "status": "ok", "version": version}));
+    assert_eq!(
+        body,
+        serde_json::json!({"service": "lilypad", "status": "ok", "full": false, "version": version})
+    );
     assert!(get("/healthz").await.starts_with("HTTP/1.0 200"));
     // Nothing else without TLS.
     assert!(get("/relay").await.starts_with("HTTP/1.0 400"));
@@ -1187,8 +1194,90 @@ async fn behind_a_proxy() {
     assert!(ask("192.0.2.1").await.starts_with("HTTP/1.0 200"));
     assert!(ask("198.51.100.1, 192.0.2.1").await.starts_with("HTTP/1.0 200"));
     assert!(ask("198.51.100.2, 192.0.2.1").await.starts_with("HTTP/1.0 429"));
+    // A proxy may add a line of its own instead.
+    let two = "198.51.100.3\r\nX-Forwarded-For: 198.51.100.4, 192.0.2.1";
+    assert!(ask(two).await.starts_with("HTTP/1.0 429"));
     assert!(ask("192.0.2.2").await.starts_with("HTTP/1.0 200"));
     assert!(http(server.local_addr(), "GET /ping HTTP/1.0\r\n\r\n".into()).await.starts_with("HTTP/1.0 200"));
+}
+
+/// Being full keeps newcomers out, and nothing else: no monitor should restart the server for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn full_is_not_broken() {
+    let server = serve(|c| c.limits.hosts = 1).await;
+    let (target, _) = echo().await;
+    let lily = game(&server, "a", "1");
+    let hosting = lily.host(target, HostOptions::default());
+    let code = online(&hosting).await;
+    let text = http(server.local_addr(), "GET /status HTTP/1.0\r\n\r\n".into()).await;
+    assert!(text.starts_with("HTTP/1.0 200"), "{text}");
+    assert!(text.contains(r#""full":true"#) && text.contains(r#""status":"ok""#), "{text}");
+    round_trip(joined(&lily, code).await.1, b"hello").await;
+}
+
+/// Without TLS there is an answer, and then the connection is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_connections_do_not_stay() {
+    let server = serve(|_| {}).await;
+    let request = "GET /status HTTP/1.1\r\nHost: a\r\n\r\n";
+    let text = http(server.local_addr(), request.repeat(2)).await;
+    assert_eq!(text.matches("HTTP/1.1 200").count(), 1, "{text}");
+    // Nor do those that never finish a request.
+    let start = Instant::now();
+    let mut tcp = TcpStream::connect(server.local_addr()).await.unwrap();
+    tcp.write_all(b"GET /status").await.unwrap();
+    let _ = timeout(Duration::from_secs(20), tcp.read_to_end(&mut Vec::new())).await.expect("in time");
+    assert!(start.elapsed() > Duration::from_secs(5));
+}
+
+/// Whoever asks for the relay and then says nothing still takes a place, until the server has had enough.
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_handshakes_are_counted() {
+    let server = serve(|c| {
+        c.tls = lilypad_server::Tls::BehindProxy;
+        c.connections = 2;
+    })
+    .await;
+    let addr = server.local_addr();
+    let request = "GET /relay HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+        Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+        Sec-WebSocket-Protocol: iroh-relay-v1, iroh-relay-v2\r\n\r\n";
+    let mut open = Vec::new();
+    for _ in 0..2 {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = [0; 12];
+        tcp.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 101");
+        open.push(tcp);
+    }
+    sleep(Duration::from_millis(500)).await;
+    let answers = async || {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        let mut text = String::new();
+        let _ = tcp.write_all(b"GET /ping HTTP/1.0\r\n\r\n").await;
+        let _ = tcp.read_to_string(&mut text).await;
+        text.starts_with("HTTP/1.0 200")
+    };
+    assert!(!answers().await, "no place left");
+    let start = Instant::now();
+    while !answers().await {
+        assert!(start.elapsed() < Duration::from_secs(20), "still taken");
+        sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Behind a proxy TCP may be for this computer only, but UDP comes from outside.
+#[tokio::test(flavor = "multi_thread")]
+async fn udp_has_an_address_of_its_own() {
+    let elsewhere = Ipv4Addr::new(127, 0, 0, 2);
+    if std::net::UdpSocket::bind((elsewhere, 0)).is_err() {
+        return;
+    }
+    let server = serve(|c| c.udp_bind = Some(elsewhere.into())).await;
+    let port = server.local_addr().port();
+    assert!(std::net::UdpSocket::bind((LOCAL, port)).is_ok());
+    assert!(std::net::UdpSocket::bind((elsewhere, port)).is_err());
 }
 
 /// Works beside a game that uses rustls its own way, and leaves the process default alone.
