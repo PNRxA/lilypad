@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
+use lilypad::ServerAddr;
 use lilypad_server::{Budget, Config, Server, Tls};
 use std::{
     io::{Read, Write},
@@ -24,6 +25,11 @@ enum Command {
     Address,
     /// Ask the server on this computer whether it is well; for container health checks
     Health,
+    /// Make a key for later, and print its pin. For games that are to trust it before the server uses it
+    NewKey {
+        /// Must not exist yet
+        file: PathBuf,
+    },
 }
 
 #[derive(Args)]
@@ -42,6 +48,9 @@ struct Options {
     /// The name or address people reach this server at; only used to print the address for games
     #[arg(long, env = "LILYPAD_PUBLIC_HOST", default_value = "YOUR-HOST", global = true)]
     public_host: String,
+    /// The pin of another key, to be printed with the address for games, which then trust both
+    #[arg(long, env = "LILYPAD_SPARE_PIN", value_parser = lilypad::wire::parse_pin, global = true)]
+    spare_pin: Option<[u8; 32]>,
     /// A certificate that browsers accept (PEM), instead of the server's own key
     #[arg(long, env = "LILYPAD_CERT", requires = "key")]
     cert: Option<PathBuf>,
@@ -67,6 +76,13 @@ struct Options {
     max_hosts_per_ip: usize,
 }
 
+/// Only if there are pins at all. When the spare key has become the server's own, there is nothing to add.
+fn with_spare(mut address: ServerAddr, spare: Option<[u8; 32]>) -> ServerAddr {
+    let pinned = !address.pins.is_empty();
+    address.pins.extend(spare.filter(|s| pinned && !address.pins.contains(s)));
+    address
+}
+
 fn main() -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env();
     // The libraries would log addresses.
@@ -79,6 +95,11 @@ fn main() -> Result<()> {
     if let Some(Command::Health) = command {
         return health(options.bind, options.port);
     }
+    if let Some(Command::NewKey { file }) = command {
+        let key = lilypad::new_identity(&file).with_context(|| format!("cannot make {}", file.display()))?;
+        println!("{}", lilypad::wire::show_pin(key.public().as_bytes()));
+        return Ok(());
+    }
     let key = options.data.join("server.key");
     let key = lilypad::identity(&key).with_context(|| format!("cannot use {}", key.display()))?;
     let mut config = Config::new(SocketAddr::new(options.bind, options.port), key);
@@ -88,8 +109,10 @@ fn main() -> Result<()> {
         _ => Tls::Pinned,
     };
     if let Some(Command::Address) = command {
-        let pin = matches!(config.tls, Tls::Pinned).then(|| *config.key.public().as_bytes());
-        println!("{}", lilypad::ServerAddr { host: options.public_host, port: options.port, pin });
+        let pins = matches!(config.tls, Tls::Pinned).then(|| *config.key.public().as_bytes());
+        let pins = pins.into_iter().collect();
+        let address = ServerAddr { host: options.public_host, port: options.port, pins };
+        println!("{}", with_spare(address, options.spare_pin));
         return Ok(());
     }
     config.codes = Some(options.data.join("codes.txt"));
@@ -98,11 +121,11 @@ fn main() -> Result<()> {
     config.limits.hosts = options.max_hosts;
     config.limits.hosts_per_ip = options.max_hosts_per_ip;
     config.budget = Budget { total: options.relay_mbit * 125_000, each: options.relay_mbit_each * 125_000 };
-    run(config, &options.public_host)
+    run(config, &options.public_host, options.spare_pin)
 }
 
 #[tokio::main]
-async fn run(config: Config, public_host: &str) -> Result<()> {
+async fn run(config: Config, public_host: &str, spare: Option<[u8; 32]>) -> Result<()> {
     let behind_proxy = matches!(config.tls, Tls::BehindProxy);
     let server = Server::start(config).await?;
     let port = server.local_addr().port();
@@ -110,7 +133,7 @@ async fn run(config: Config, public_host: &str) -> Result<()> {
     if behind_proxy {
         tracing::info!("address for games: the proxy's host and port, such as {public_host}:443");
     } else {
-        tracing::info!("address for games: {}", server.address(public_host));
+        tracing::info!("address for games: {}", with_spare(server.address(public_host), spare));
     }
     #[cfg(unix)]
     {

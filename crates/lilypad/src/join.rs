@@ -4,11 +4,14 @@ use crate::{
     net::Directory,
     peers::route,
     tunnel::pump,
-    wire::{Code, Join, alpn},
+    wire::{Code, Join, alpn, old_alpn},
 };
 use iroh::{
     Endpoint, EndpointAddr, SecretKey,
-    endpoint::{Connection, ConnectionError, VarInt},
+    endpoint::{
+        ConnectError, ConnectOptions, ConnectingError, Connection, ConnectionError, TransportErrorCode,
+        VarInt,
+    },
 };
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -183,6 +186,7 @@ impl Guest {
             version: self.version,
             code: self.code,
             obeys_relay_only: true,
+            knows_tag: true,
         };
         let found = tokio::select! {
             _ = stop.cancelled() => return Error::shut_down(),
@@ -194,8 +198,9 @@ impl Guest {
         let _ = hidden.set(found.relay_only);
         // From here on, or never: an endpoint tells the other side its addresses as soon as they are connected.
         let relay_only = self.options.relay_only || found.relay_only;
-        let alpn = alpn(found.relay_only);
-        let endpoint = match self.directory.endpoint(key, &found.relay, relay_only, alpn).await {
+        // Hosts before 0.2.0 only know the second one.
+        let alpns = (alpn(&found.host, found.relay_only, &request.code), old_alpn(found.relay_only));
+        let endpoint = match self.directory.endpoint(key, &found.relay, relay_only).await {
             Ok(endpoint) => endpoint,
             Err(e) => return e,
         };
@@ -203,7 +208,7 @@ impl Guest {
             let relay = self.directory.relay(&found.relay)?;
             let host = EndpointAddr::new(found.host).with_relay_url(relay.url.clone());
             let hello = Hello { code: request.code, game: request.game, version: request.version };
-            let conn = timeout(CONNECT_TIME, knock(&endpoint, host, alpn, &hello));
+            let conn = timeout(CONNECT_TIME, knock(&endpoint, host, alpns, &hello));
             let conn = conn.await.map_err(|_| Error::TimedOut)??;
             let local = |e: std::io::Error| Error::Local(e.to_string());
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.map_err(local)?;
@@ -226,12 +231,14 @@ impl Guest {
 async fn knock(
     endpoint: &Endpoint,
     host: EndpointAddr,
-    alpn: &[u8],
+    (alpn, old): (Vec<u8>, &[u8]),
     hello: &Hello,
 ) -> Result<Connection, Error> {
-    let conn = endpoint.connect(host, alpn).await.map_err(|e| {
+    let options = ConnectOptions::new().with_additional_alpns(vec![old.to_vec()]);
+    let conn = async { Ok(endpoint.connect_with_opts(host, &alpn, options).await?.await?) };
+    let conn = conn.await.map_err(|e: ConnectError| {
         tracing::debug!("connect: {e:?}");
-        Error::TimedOut
+        if is_wrong_tag(&e) { Error::CodeNotFound } else { Error::TimedOut }
     })?;
     let greeting = async {
         let (mut send, mut recv) = conn.open_bi().await.ok()?;
@@ -243,6 +250,17 @@ async fn knock(
         Some(()) => Ok(conn),
         None => Err(farewell(conn.closed().await)),
     }
+}
+
+/// The host speaks neither protocol. Usually it has got another code since the directory answered. It could also have
+/// become relay only, or stopped being so; asking the directory again, as for any code, helps with that, too.
+fn is_wrong_tag(e: &ConnectError) -> bool {
+    /// `no_application_protocol` in TLS.
+    const ALERT: u8 = 120;
+    let ConnectError::Connecting { source: ConnectingError::ConnectionError { source, .. }, .. } = e else {
+        return false;
+    };
+    matches!(source, ConnectionError::ConnectionClosed(c) if c.error_code == TransportErrorCode::crypto(ALERT))
 }
 
 async fn forward(listener: TcpListener, conn: Connection) -> Error {

@@ -216,8 +216,8 @@ impl Server {
 
     /// What to configure games with, given the name or address people reach this server at.
     pub fn address(&self, host: &str) -> ServerAddr {
-        let pin = self.pinned.then(|| *self.key.public().as_bytes());
-        ServerAddr { host: host.into(), port: self.addr.port(), pin }
+        let pins = self.pinned.then(|| *self.key.public().as_bytes()).into_iter().collect();
+        ServerAddr { host: host.into(), port: self.addr.port(), pins }
     }
 
     /// Direct sessions go on without us; relayed ones end unless we are back within some 10 seconds.

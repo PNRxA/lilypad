@@ -90,8 +90,8 @@ fn provider() -> Arc<CryptoProvider> {
 }
 
 fn trust(addr: &ServerAddr, also: Option<[u8; 32]>) -> CaTlsConfig {
-    let keys: Vec<_> = addr.pin.into_iter().chain(also).collect();
-    let web = addr.pin.is_none();
+    let keys: Vec<_> = addr.pins.iter().copied().chain(also).collect();
+    let web = addr.pins.is_empty();
     CaTlsConfig::custom_server_cert_verifier(Arc::new(move |provider: Arc<CryptoProvider>| {
         let algorithms = provider.signature_verification_algorithms;
         let web = web.then(|| CaTlsConfig::embedded().server_cert_verifier(provider)).transpose()?;
@@ -166,7 +166,8 @@ impl Directory {
     async fn ask<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T, Failure> {
         let body = serde_json::to_vec(body).map_err(|_| Error::ServerUnreachable)?;
         let url = format!("https://{}:{}{path}", self.addr.host, self.addr.port);
-        let mut answer = self.http.post(url).body(body).send().await.map_err(unreachable)?;
+        let request = self.http.post(url).header("content-type", "application/json").body(body);
+        let mut answer = request.send().await.map_err(unreachable)?;
         let status = answer.status();
         let mut text = Vec::new();
         while let Some(part) = answer.chunk().await.map_err(unreachable)? {
@@ -215,7 +216,9 @@ impl Directory {
         round: u64,
         relay_only: bool,
     ) -> Result<Registered, Error> {
-        let request = |time| Register::new(key, game, version, keep, round, time).relay_only(key, relay_only);
+        let request = |time| {
+            Register::new(key, game, version, keep, round, time).relay_only(key, relay_only).needs_tag()
+        };
         self.ask_signed(REGISTER, request).await
     }
 
@@ -235,13 +238,12 @@ impl Directory {
         Ok(Arc::new(RelayConfig::new(url, Some(quic)).with_auth_token(&admission.token)))
     }
 
-    /// An endpoint that knows no server but ours. Hosts are found with this `alpn`.
+    /// An endpoint that knows no server but ours. Nobody can connect to it yet.
     pub async fn endpoint(
         &self,
         key: SecretKey,
         admission: &Admission,
         relay_only: bool,
-        alpn: &[u8],
     ) -> Result<Endpoint, Error> {
         // Bounds what a slow game makes us buffer, per guest: 2 MiB each way.
         let quic = QuicTransportConfig::builder()
@@ -258,7 +260,7 @@ impl Directory {
         let mut builder = Endpoint::builder(presets::Empty)
             .crypto_provider(provider())
             .secret_key(key)
-            .alpns(vec![alpn.to_vec()])
+            .alpns(vec![alpn_for_nobody()])
             .relay_mode(RelayMode::Custom(RelayMap::from_iter([self.relay(admission)?])))
             .ca_tls_config(trust(&self.addr, Some(*admission.udp_key.as_bytes())))
             .dns_resolver(DnsResolver::custom(SystemDns))
