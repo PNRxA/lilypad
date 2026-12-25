@@ -4,7 +4,7 @@ use crate::{Error, wire::*};
 use iroh::{
     Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
     dns::{BoxIter, DnsError, DnsResolver, Resolver, TxtRecordData},
-    endpoint::{NetReportConfig, PortmapperConfig, QuicTransportConfig, VarInt, presets},
+    endpoint::{NetReportConfig, PortmapperConfig, QuicTransportConfig, RelayStatus, VarInt, presets},
 };
 use iroh_relay::{RelayQuicConfig, tls::CaTlsConfig};
 use rustls::{
@@ -21,7 +21,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     pin::Pin,
     sync::{
-        Arc,
+        Arc, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
@@ -34,8 +34,25 @@ const STREAMS: u32 = 16;
 #[derive(Debug)]
 struct Trust {
     keys: Vec<[u8; 32]>,
+    also: Option<UdpKey>,
     web: Option<Arc<dyn ServerCertVerifier>>,
     algorithms: WebPkiSupportedAlgorithms,
+}
+
+/// The key the server uses for address discovery, as the directory has told last: it can change while we are online.
+#[derive(Clone, Debug)]
+struct UdpKey(Arc<RwLock<[u8; 32]>>);
+
+impl UdpKey {
+    fn new(admission: &Admission) -> UdpKey {
+        UdpKey(Arc::new(RwLock::new(*admission.udp_key.as_bytes())))
+    }
+    fn is(&self, key: &[u8; 32]) -> bool {
+        *self.0.read().unwrap_or_else(PoisonError::into_inner) == *key
+    }
+    fn learn(&self, admission: &Admission) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = *admission.udp_key.as_bytes();
+    }
 }
 
 /// The key in an Ed25519 certificate.
@@ -55,7 +72,8 @@ impl ServerCertVerifier for Trust {
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         // Names and dates in the certificate mean nothing here; that the server has the key is checked below.
-        if key_of(cert).is_some_and(|k| self.keys.contains(&k)) {
+        let trusted = |k: &[u8; 32]| self.keys.contains(k) || self.also.as_ref().is_some_and(|a| a.is(k));
+        if key_of(cert).is_some_and(|k| trusted(&k)) {
             return Ok(ServerCertVerified::assertion());
         }
         match &self.web {
@@ -89,13 +107,13 @@ fn provider() -> Arc<CryptoProvider> {
     iroh_relay::tls::default_provider()
 }
 
-fn trust(addr: &ServerAddr, also: Option<[u8; 32]>) -> CaTlsConfig {
-    let keys: Vec<_> = addr.pins.iter().copied().chain(also).collect();
+fn trust(addr: &ServerAddr, also: Option<UdpKey>) -> CaTlsConfig {
+    let keys = addr.pins.clone();
     let web = addr.pins.is_empty();
     CaTlsConfig::custom_server_cert_verifier(Arc::new(move |provider: Arc<CryptoProvider>| {
         let algorithms = provider.signature_verification_algorithms;
         let web = web.then(|| CaTlsConfig::embedded().server_cert_verifier(provider)).transpose()?;
-        Ok(Arc::new(Trust { keys: keys.clone(), web, algorithms }))
+        Ok(Arc::new(Trust { keys: keys.clone(), also: also.clone(), web, algorithms }))
     }))
 }
 
@@ -135,6 +153,46 @@ impl Resolver for SystemDns {
     fn clear_cache(&self) {}
     fn reset(&self) -> Box<dyn Resolver> {
         Box::new(SystemDns)
+    }
+}
+
+/// An endpoint's way to the relay, for longer than its first token is good.
+pub struct RelayLink {
+    endpoint: Endpoint,
+    url: RelayUrl,
+    /// Counts the URLs there have been.
+    nth: u64,
+    udp_key: UdpKey,
+}
+
+impl RelayLink {
+    /// Has the relay refused the token? Not if this is still about one that has been replaced.
+    pub fn is_refused(&self, relays: &[RelayStatus]) -> bool {
+        relays.iter().any(|r| *r.url() == self.url && r.auth_denied_reason() == Some(NOT_ADMITTED))
+    }
+
+    /// With every answer of the directory.
+    pub fn learn(&self, admission: &Admission) {
+        self.udp_key.learn(admission);
+    }
+
+    /// For the next connection that iroh begins. The one there is goes on with its old token, also when it has to dial
+    /// again: see `replace`.
+    pub async fn renew(&self, directory: &Directory, admission: &Admission) {
+        self.endpoint.insert_relay(self.url.clone(), directory.relay_at(&self.url, admission)).await;
+    }
+
+    /// Begins anew with this token. Iroh reads the token only when it starts to use a relay, and never stops trying with
+    /// the one it had. So the relay gets a URL that iroh takes for another relay's. Only the fragment differs, which is
+    /// never sent and not part of what is signed: the server, proxies and the other side notice nothing. The old
+    /// connection ends after a minute without use.
+    pub async fn replace(&mut self, directory: &Directory, admission: &Admission) -> Result<(), Error> {
+        self.nth += 1;
+        let new = directory.relay_url(self.nth)?;
+        self.endpoint.insert_relay(new.clone(), directory.relay_at(&new, admission)).await;
+        self.endpoint.remove_relay(&self.url).await;
+        self.url = new;
+        Ok(())
     }
 }
 
@@ -230,12 +288,17 @@ impl Directory {
         self.ask(JOIN, request).await.map_err(Failure::into)
     }
 
-    /// Where the relay is, as seen from here, and the way in.
-    pub fn relay(&self, admission: &Admission) -> Result<Arc<RelayConfig>, Error> {
-        let url = format!("https://{}:{}", self.addr.host, self.addr.port);
-        let url: RelayUrl = url.parse().map_err(|_| Error::BadServerAddress)?;
+    /// Where the relay is, as seen from here. The nth URL leads to the same place as the others.
+    pub fn relay_url(&self, nth: u64) -> Result<RelayUrl, Error> {
+        let fragment = if nth == 0 { String::new() } else { format!("#{nth}") };
+        let url = format!("https://{}:{}/{fragment}", self.addr.host, self.addr.port);
+        url.parse().map_err(|_| Error::BadServerAddress)
+    }
+
+    /// With the way in.
+    fn relay_at(&self, url: &RelayUrl, admission: &Admission) -> Arc<RelayConfig> {
         let quic = RelayQuicConfig::new(admission.udp_port);
-        Ok(Arc::new(RelayConfig::new(url, Some(quic)).with_auth_token(&admission.token)))
+        Arc::new(RelayConfig::new(url.clone(), Some(quic)).with_auth_token(&admission.token))
     }
 
     /// An endpoint that knows no server but ours. Nobody can connect to it yet.
@@ -244,7 +307,7 @@ impl Directory {
         key: SecretKey,
         admission: &Admission,
         relay_only: bool,
-    ) -> Result<Endpoint, Error> {
+    ) -> Result<(Endpoint, RelayLink), Error> {
         // Bounds what a slow game makes us buffer, per guest: 2 MiB each way.
         let quic = QuicTransportConfig::builder()
             .max_concurrent_bidi_streams(VarInt::from_u32(STREAMS))
@@ -257,12 +320,13 @@ impl Directory {
         let mut reports = NetReportConfig::default();
         // It would call port 80 of whoever owns the server's name.
         reports.captive_portal_check = false;
+        let (url, udp_key) = (self.relay_url(0)?, UdpKey::new(admission));
         let mut builder = Endpoint::builder(presets::Empty)
             .crypto_provider(provider())
             .secret_key(key)
             .alpns(vec![alpn_for_nobody()])
-            .relay_mode(RelayMode::Custom(RelayMap::from_iter([self.relay(admission)?])))
-            .ca_tls_config(trust(&self.addr, Some(*admission.udp_key.as_bytes())))
+            .relay_mode(RelayMode::Custom(RelayMap::from_iter([self.relay_at(&url, admission)])))
+            .ca_tls_config(trust(&self.addr, Some(udp_key.clone())))
             .dns_resolver(DnsResolver::custom(SystemDns))
             .net_report_config(reports)
             .transport_config(quic);
@@ -272,7 +336,8 @@ impl Directory {
         if relay_only || !self.map_ports.load(Relaxed) {
             builder = builder.portmapper_config(PortmapperConfig::Disabled);
         }
-        builder.bind().await.map_err(|e| Error::Local(e.to_string()))
+        let endpoint = builder.bind().await.map_err(|e| Error::Local(e.to_string()))?;
+        Ok((endpoint.clone(), RelayLink { endpoint, url, nth: 0, udp_key }))
     }
 }
 
@@ -308,4 +373,76 @@ fn unreachable(e: reqwest::Error) -> Error {
         cause = inner.map(|e| e as _).or_else(|| e.source());
     }
     Error::ServerUnreachable
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::{
+        EndpointAddr,
+        endpoint::{ConnectError, ConnectOptions, ConnectingError, ConnectionError, TransportErrorCode},
+    };
+
+    fn admission(key: &SecretKey) -> Admission {
+        Admission { token: "t".into(), udp_port: 1, udp_key: key.public() }
+    }
+
+    #[test]
+    fn relay_urls_differ_only_for_iroh() {
+        for host in ["lily.example.net", "192.0.2.1", "[2001:db8::1]"] {
+            let directory = Directory::new(format!("{host}:1234").parse().unwrap()).unwrap();
+            let urls = [0, 1, 2].map(|n| directory.relay_url(n).unwrap());
+            assert!(urls[0] != urls[1] && urls[1] != urls[2]);
+            for url in &urls {
+                assert_eq!(url.join("relay").unwrap().as_str(), format!("https://{host}:1234/relay"));
+                assert_eq!(url.join("ping").unwrap().as_str(), format!("https://{host}:1234/ping"));
+                assert_eq!(url.signature_canonical(), urls[0].signature_canonical());
+            }
+        }
+    }
+
+    #[test]
+    fn the_key_for_udp_may_change() {
+        let (old, new) = (SecretKey::generate(), SecretKey::generate());
+        let key = UdpKey::new(&admission(&old));
+        let seen_by_iroh = key.clone();
+        key.learn(&admission(&new));
+        assert!(seen_by_iroh.is(new.public().as_bytes()) && !seen_by_iroh.is(old.public().as_bytes()));
+    }
+
+    /// Somebody may know the key of a dedicated server and be quicker than its first code.
+    #[tokio::test]
+    async fn the_door_is_closed_at_first() {
+        // There is no server: this is about what the endpoint does by itself.
+        let directory = Directory::new("127.0.0.1:1".parse().unwrap()).unwrap();
+        directory.map_ports.store(false, Relaxed);
+        let any = admission(&SecretKey::generate());
+        let make = || directory.endpoint(SecretKey::generate(), &any, false);
+        let (host, _) = make().await.unwrap();
+        let port = host.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
+        let addr = EndpointAddr::new(host.id()).with_ip_addr((Ipv4Addr::LOCALHOST, port).into());
+        let id = host.id();
+        tokio::spawn(async move {
+            while let Some(incoming) = host.accept().await {
+                tokio::spawn(async move { incoming.await.map(drop) });
+            }
+        });
+        let guess = Code::from_hash(&[1; 32]);
+        for offers in [
+            vec![OLD_ALPN.to_vec(), OLD_ALPN_RELAY_ONLY.to_vec()],
+            vec![alpn(&id, false, &guess), alpn(&id, true, &guess)],
+            vec![alpn_for_nobody()],
+        ] {
+            let (guest, _) = make().await.unwrap();
+            let options = ConnectOptions::new().with_additional_alpns(offers[1..].to_vec());
+            let attempt =
+                async { Ok(guest.connect_with_opts(addr.clone(), &offers[0], options).await?.await?) };
+            let attempt = attempt.await;
+            let Err(ConnectError::Connecting { source, .. }) = attempt else { panic!("{attempt:?}") };
+            let ConnectingError::ConnectionError { source, .. } = source else { panic!("{source:?}") };
+            // `no_application_protocol`
+            let mute = matches!(&source, ConnectionError::ConnectionClosed(c) if c.error_code == TransportErrorCode::crypto(120));
+            assert!(mute, "{source:?}");
+        }
+    }
 }

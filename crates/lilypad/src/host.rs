@@ -545,7 +545,7 @@ impl Host {
         };
 
         let relay_only = self.options.relay_only;
-        let endpoint = self.directory.endpoint(key.clone(), &first.relay, relay_only).await?;
+        let (endpoint, mut link) = self.directory.endpoint(key.clone(), &first.relay, relay_only).await?;
         // No code has been shown yet, so the door is closed.
         *state.door() = Some(Door { endpoint: endpoint.clone(), relay_only });
         let mut relay = endpoint.home_relay_status();
@@ -553,6 +553,11 @@ impl Host {
         let mut linked = connected(&relay.get());
         let mut registered: (u64, Result<Code, Error>) = (round, Ok(first.code));
         let mut renewed = Instant::now();
+        // The relay does not take our token: it has expired, or the server has another key.
+        let mut refused = link.is_refused(&relay.get());
+        // From the directory since the relay is gone, and not tried yet. So there is at most one new way to the relay for
+        // each answer, and none if the old token still does.
+        let mut fresh = None;
         let mut next = tokio::time::Instant::now() + HEARTBEAT;
         let mut linked_by = Some(next);
         let host = Arc::new(self);
@@ -567,6 +572,11 @@ impl Host {
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
+            if refused && let Some(admission) = fresh.take() {
+                refused = false;
+                renewed = Instant::now();
+                link.replace(&host.directory, &admission).await?;
+            }
             match &registered.1 {
                 // The game wants another one by now.
                 Ok(_) if registered.0 != state.round() => {}
@@ -589,9 +599,11 @@ impl Host {
                 changed = relay.updated() => match changed {
                     Ok(now) => {
                         let before = std::mem::replace(&mut linked, connected(&now));
+                        refused = !linked && (refused || link.is_refused(&now));
                         if before && !linked {
                             // Perhaps the server has restarted, and forgotten us.
                             registered.1 = Err(Error::ServerUnreachable);
+                            fresh = None;
                             (next, ask_again) = (tokio::time::Instant::now(), true);
                         }
                     }
@@ -612,10 +624,14 @@ impl Host {
                         RETRY
                     };
                     next = tokio::time::Instant::now() + wait;
-                    if let Ok(r) = &answer.1 && renewed.elapsed() > RENEW {
-                        renewed = Instant::now();
-                        let config = host.directory.relay(&r.relay)?;
-                        endpoint.insert_relay(config.url.clone(), config).await;
+                    if let Ok(r) = &answer.1 {
+                        link.learn(&r.relay);
+                        // One that was asked for before the relay was gone may be as old as that.
+                        fresh = (!linked && !ask_again).then(|| r.relay.clone());
+                        if renewed.elapsed() > RENEW {
+                            renewed = Instant::now();
+                            link.renew(&host.directory, &r.relay).await;
+                        }
                     }
                     registered = (answer.0, answer.1.map(|r| r.code));
                 }

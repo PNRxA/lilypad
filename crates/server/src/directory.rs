@@ -20,8 +20,6 @@ use std::{
 
 /// Difference between clocks, and age, that a signed request may have.
 const CLOCK_SKEW: u64 = 120;
-/// How long an endpoint may (re)connect to the relay without asking again. Hosts ask every hour.
-const TOKEN_TIME: u64 = 48 * 3600;
 
 #[derive(Clone, Debug)]
 pub struct Limits {
@@ -40,6 +38,8 @@ pub struct Limits {
     /// Successful joins per address and per network: each gives out a token for the relay.
     pub joins: Rate,
     pub network_joins: Rate,
+    /// How long an endpoint may (re)connect to the relay without asking again, in whole seconds. Hosts ask all the time.
+    pub token_time: Duration,
 }
 
 impl Default for Limits {
@@ -55,6 +55,7 @@ impl Default for Limits {
             calm: Duration::from_secs(60),
             joins: rate(30, 2_000),
             network_joins: rate(120, 500),
+            token_time: Duration::from_secs(48 * 3600),
         }
     }
 }
@@ -377,7 +378,7 @@ impl Directory {
 
     /// The token says until when, and proves that it is from us and for this endpoint.
     pub fn admit(&self, id: EndpointId) -> Admission {
-        let until = unix_time() + TOKEN_TIME;
+        let until = unix_time() + self.limits.token_time.as_secs();
         let token = format!("{until}.{}", self.mac(&id, until));
         Admission { token, udp_port: self.udp.0, udp_key: self.udp.1 }
     }

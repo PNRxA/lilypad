@@ -17,6 +17,7 @@ use iroh_relay::{
     },
     tls::{CaTlsConfig, default_provider},
 };
+use lilypad::wire::NOT_ADMITTED;
 use std::{
     collections::HashMap,
     net::IpAddr,
@@ -98,7 +99,7 @@ impl AccessControl for Doorman {
         let deny = |why: &str| Access::Deny { reason: Some(why.into()) };
         if !self.directory.is_admitted(&request.endpoint_id(), request.auth_token().as_deref()) {
             tracing::debug!("relay: {} has no token", request.endpoint_id().fmt_short());
-            return deny("not admitted");
+            return deny(NOT_ADMITTED);
         }
         // A full relay is not a broken one.
         if request.endpoint_id() == self.own {

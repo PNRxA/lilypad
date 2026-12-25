@@ -275,6 +275,9 @@ pub struct Found {
     pub relay_only: bool,
 }
 
+/// Why the relay turns somebody away whose token is no good, in all versions of the server.
+pub const NOT_ADMITTED: &str = "not admitted";
+
 /// What it takes to use the relay.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Admission {

@@ -201,12 +201,11 @@ impl Guest {
         // Hosts before 0.2.0 only know the second one.
         let alpns = (alpn(&found.host, found.relay_only, &request.code), old_alpn(found.relay_only));
         let endpoint = match self.directory.endpoint(key, &found.relay, relay_only).await {
-            Ok(endpoint) => endpoint,
+            Ok((endpoint, _)) => endpoint,
             Err(e) => return e,
         };
         let session = async {
-            let relay = self.directory.relay(&found.relay)?;
-            let host = EndpointAddr::new(found.host).with_relay_url(relay.url.clone());
+            let host = EndpointAddr::new(found.host).with_relay_url(self.directory.relay_url(0)?);
             let hello = Hello { code: request.code, game: request.game, version: request.version };
             let conn = timeout(CONNECT_TIME, knock(&endpoint, host, alpns, &hello));
             let conn = conn.await.map_err(|_| Error::TimedOut)??;

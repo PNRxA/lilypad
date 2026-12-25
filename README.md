@@ -100,13 +100,20 @@ refuse an address with more than one key.**
 3. When it is needed, put the file in place of `server.key` in the data folder, where user 1000 has to be able to read
    it, and restart. Leave `codes.txt` there, so that dedicated servers keep their codes.
 
-Relayed games end then. Hosts that are online can be joined again after an hour at most, or as soon as they host anew.
-If the old key was stolen, games trust it until they get an address without it.
+Hosts with 0.2.0 that know the address with both keys come back by themselves, usually within seconds, and can be joined
+again. Those with an identity file have the same code, all others a new one. Direct games go on; relayed ones end, and
+the guests have to join again. If the old key was stolen, games trust it until they get an address without it.
+
+With a certificate or a reverse proxy the address has no key in it, but the server still has one. If that changes, hosts
+from before 0.2.0 have to be restarted.
 
 ### Updating from 0.1
 
 **Update the server first**, then the games. Old and new servers work with old and new games. But guests with 0.1 cannot
 join hosts with 0.2.0: they are told to update ([more](docs/PROTOCOL.md#versions)). New guests can join old hosts.
+
+**Dedicated servers with 0.1 that have been up for more than 48 hours have to be restarted after the lilypad server
+was**, now and after every later restart. They do not come back by themselves. With 0.2.0 they do.
 
 ## The command line tool
 

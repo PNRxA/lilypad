@@ -47,9 +47,15 @@ async fn serve(change: impl Fn(&mut lilypad_server::Config)) -> Server {
 
 /// The same server again. The system may take a moment to give the port back.
 async fn start_again(port: u16) -> Server {
+    start_changed(port, |_| {}).await
+}
+
+async fn start_changed(port: u16, change: impl Fn(&mut lilypad_server::Config)) -> Server {
     let start = Instant::now();
     loop {
-        match Server::start(config(port)).await {
+        let mut c = config(port);
+        change(&mut c);
+        match Server::start(c).await {
             Ok(server) => return server,
             Err(e) => assert!(start.elapsed() < Duration::from_secs(20), "{e:#}"),
         }
@@ -267,6 +273,160 @@ async fn the_server_restarts() {
     round_trip(addr, b"new guest").await;
     open.write_all(b"x").await.unwrap();
     assert_eq!(open.read_u8().await.unwrap(), b'x');
+}
+
+/// For good: at first the two sides may choose different ways, and give up one that the other has just taken.
+async fn settled(hosting: &Hosting, joining: &Joining) {
+    let mut since = Instant::now();
+    until("a direct route", || {
+        let direct = matches!(joining.status(), JoinStatus::Connected { route: Route::Direct, .. })
+            && hosting.peers().iter().all(|p| p.route == Route::Direct);
+        if !direct {
+            since = Instant::now();
+        }
+        since.elapsed() > Duration::from_secs(1)
+    })
+    .await;
+}
+
+/// Sends a byte every now and then over one connection, for as long as this value lives. Every answer has to come
+/// within this time.
+struct Playing(tokio::task::JoinHandle<()>);
+
+impl Playing {
+    async fn start(addr: SocketAddr, patience: Duration) -> Playing {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        Playing(tokio::spawn(async move {
+            for n in (0..=255u8).cycle() {
+                tcp.write_all(&[n]).await.unwrap();
+                assert_eq!(timeout(patience, tcp.read_u8()).await.expect("no interruption").unwrap(), n);
+                sleep(Duration::from_millis(50)).await;
+            }
+        }))
+    }
+    async fn stop(self) {
+        // Long enough for another answer.
+        sleep(Duration::from_millis(500)).await;
+        assert!(!self.0.is_finished(), "{:?}", self.0.await);
+        self.0.abort();
+    }
+}
+
+/// Dedicated servers run for longer than a token for the relay is good. Iroh would go on with the first one for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosts_come_back_with_an_expired_token() {
+    let server = serve(|c| c.limits.token_time = Duration::from_secs(6)).await;
+    let port = server.local_addr().port();
+    let (target, _) = echo().await;
+    let (host, guest) = (game(&server, "a", "1"), game(&server, "a", "1"));
+    let start = Instant::now();
+    let hosting = host.host(target, HostOptions::default());
+    let code = online(&hosting).await;
+    let (joining, addr) = joined(&guest, code).await;
+    settled(&hosting, &joining).await;
+    let playing = Playing::start(addr, Duration::from_secs(2)).await;
+
+    // Twice: the way back is there again the next time, and has a token of its own.
+    let mut server = Some(server);
+    for token_time in [6, 48 * 3600] {
+        sleep(Duration::from_secs(8)).await;
+        server.take().unwrap().shut_down().await;
+        until("the host to notice", || matches!(hosting.status(), HostStatus::Retrying(_))).await;
+        let again = start_changed(port, |c| c.limits.token_time = Duration::from_secs(token_time)).await;
+        until("the host to be back", || hosting.status() == HostStatus::Online).await;
+        assert_eq!(hosting.code(), Some(code));
+        for relay_only in [false, true] {
+            let joining = guest.join(&code.to_string(), JoinOptions { relay_only }).unwrap();
+            let addr = timeout(Duration::from_secs(20), joining.connected()).await.unwrap().unwrap();
+            round_trip(addr, b"new guest").await;
+        }
+        server = Some(again);
+    }
+    assert!(start.elapsed() > Duration::from_secs(16));
+    playing.stop().await;
+    assert!(matches!(joining.status(), JoinStatus::Connected { route: Route::Direct, .. }));
+}
+
+/// Only the host's token has expired. Its guest, whom it knows by the old way to the relay, is there on the new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn relayed_guests_stay_when_the_host_needs_a_new_token() {
+    let server = serve(|c| c.limits.token_time = Duration::from_secs(12)).await;
+    let port = server.local_addr().port();
+    let (target, _) = echo().await;
+    let (host, guest) = (game(&server, "a", "1"), game(&server, "a", "1"));
+    let start = Instant::now();
+    let hosting = host.host(target, HostOptions::default());
+    let code = online(&hosting).await;
+    // Proves that the relay knows the host as well, or closing it might miss a connection that is just coming in.
+    joined(&guest, code).await;
+    // The host gets back in with the token it has, and guests get better ones from now on.
+    server.shut_down().await;
+    until("the host to notice", || matches!(hosting.status(), HostStatus::Retrying(_))).await;
+    let server = start_again(port).await;
+    until("the host to be back", || hosting.status() == HostStatus::Online).await;
+    assert!(start.elapsed() < Duration::from_secs(12), "too slow for this test");
+    let joining = guest.join(&code.to_string(), JoinOptions { relay_only: true }).unwrap();
+    let addr = timeout(Duration::from_secs(20), joining.connected()).await.unwrap().unwrap();
+    let playing = Playing::start(addr, Duration::from_secs(20)).await;
+
+    sleep(Duration::from_secs(14).saturating_sub(start.elapsed())).await;
+    server.shut_down().await;
+    until("the host to notice", || matches!(hosting.status(), HostStatus::Retrying(_))).await;
+    let _server = start_again(port).await;
+    until("the host to be back", || hosting.status() == HostStatus::Online).await;
+    round_trip(addr, b"still inside").await;
+    // Iroh gives up the old way after a minute.
+    sleep(Duration::from_secs(70)).await;
+    round_trip(addr, b"much later").await;
+    playing.stop().await;
+    assert_eq!(hosting.status(), HostStatus::Online);
+    assert_eq!(hosting.peers().len(), 1);
+}
+
+/// The spare key takes over under a running dedicated server.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosts_come_back_to_another_key() {
+    let codes = std::env::temp_dir().join(format!("lilypad-swap-codes-{}", std::process::id()));
+    let identity = std::env::temp_dir().join(format!("lilypad-swap-id-{}", std::process::id()));
+    let server = serve(|c| c.codes = Some(codes.clone())).await;
+    let port = server.local_addr().port();
+    let spare = SecretKey::generate();
+    let mut addr = server.address("127.0.0.1");
+    addr.pins.push(*spare.public().as_bytes());
+    let lily =
+        || Lilypad::new(Config { server: addr.clone(), game: "a".into(), version: "1".into() }).unwrap();
+    let (host, guest) = (lily(), lily());
+    let (target, _) = echo().await;
+    let hosting = host.host(target, HostOptions { identity: Some(identity.clone()), ..Default::default() });
+    let code = online(&hosting).await;
+    let (joining, at) = joined(&guest, code).await;
+    settled(&hosting, &joining).await;
+    let playing = Playing::start(at, Duration::from_secs(2)).await;
+
+    server.shut_down().await;
+    until("the host to notice", || matches!(hosting.status(), HostStatus::Retrying(_))).await;
+    let server = start_changed(port, |c| {
+        c.key = spare.clone();
+        c.codes = Some(codes.clone());
+    })
+    .await;
+    assert_eq!(server.address("127.0.0.1").pins, [*spare.public().as_bytes()]);
+    until("the host to be back", || hosting.status() == HostStatus::Online).await;
+    assert_eq!(hosting.code(), Some(code), "written down");
+    for relay_only in [false, true] {
+        let joining = guest.join(&code.to_string(), JoinOptions { relay_only }).unwrap();
+        let addr = timeout(Duration::from_secs(20), joining.connected()).await.unwrap().unwrap();
+        round_trip(addr, b"new guest").await;
+        if !relay_only {
+            settled(&hosting, &joining).await;
+        }
+    }
+    playing.stop().await;
+    assert!(matches!(joining.status(), JoinStatus::Connected { route: Route::Direct, .. }));
+    drop(hosting);
+    for file in [codes, identity] {
+        std::fs::remove_file(file).unwrap();
+    }
 }
 
 fn noise(seed: u64, len: usize) -> Vec<u8> {
