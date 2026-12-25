@@ -170,13 +170,15 @@ impl Server {
         let addr = listener.local_addr()?;
         let listener = TcpListener::from_std(listener)?;
         let slots = || Slots::new(config.connections, config.connections_per_ip);
+        let relayed =
+            Slots::new(config.connections.min(config.budget.connections()), config.connections_per_ip);
         let discovery = discovery::listen(addr, own, slots())
             .with_context(|| format!("cannot listen on {addr} (UDP)"))?;
 
         let udp_port = config.public_udp_port.unwrap_or(addr.port());
         let directory = Arc::new(Directory::new(&config.key, config.limits, udp_port, config.codes)?);
         let shared = Arc::new(Shared {
-            relay: Relay::new(directory.clone(), slots(), config.budget)?,
+            relay: Relay::new(directory.clone(), relayed, config.budget)?,
             directory,
             acceptor: acceptor.map(|c| TlsAcceptor::from(Arc::new(c))),
             slots: match config.tls {
