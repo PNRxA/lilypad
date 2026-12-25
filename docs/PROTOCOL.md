@@ -57,7 +57,7 @@ For launchers and monitoring. No library needed:
 * address without: `GET https://HOST:PORT/status`, with the usual certificate check
 
 ```json
-{"service":"lilypad","status":"ok","full":false,"version":"0.2.0"}
+{"service":"lilypad","status":"ok","full":false,"version":"0.2.1"}
 ```
 
 | | |
@@ -266,6 +266,9 @@ The server keeps no log of addresses or codes. Every 10 minutes it writes down h
 For this hosts say `"needs_tag": true` when they register, and guests `"knows_tag": true` when they ask for a host. The
 first is not covered by the signature, as older servers would refuse it then. Whoever changes it only changes what older
 guests are told.
+
+0.2.1 only changes the server: [the wrong version no longer counts as a wrong code](#guessing-codes). Games need not
+update for it, and those with 0.2.0 and 0.2.1 work together.
 
 What needs a newer version:
 
