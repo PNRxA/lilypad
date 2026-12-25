@@ -1520,6 +1520,36 @@ async fn full_is_not_broken() {
     round_trip(joined(&lily, code).await.1, b"hello").await;
 }
 
+/// The relay takes no more connections than its budget has room for, however many there may be otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_budget_is_for_few() {
+    let server = serve(|c| c.budget.total = 2 * 1024).await;
+    let (target, _) = echo().await;
+    let lily = game(&server, "a", "1");
+    let hosts = [(); 2].map(|()| lily.host(target, HostOptions::default()));
+    for hosting in &hosts {
+        online(hosting).await;
+    }
+    let text = http(server.local_addr(), "GET /status HTTP/1.0\r\n\r\n".into()).await;
+    assert!(text.starts_with("HTTP/1.0 200") && text.contains(r#""full":true"#), "{text}");
+
+    let key = SecretKey::generate();
+    let register = Register::new(&key, "a", "1", false, 0, unix_time());
+    let r: Registered = serde_json::from_str(&post(&server, REGISTER, &register).await).unwrap();
+    let transport = QuicTransportConfig::default();
+    let (endpoint, _) = raw_endpoint(&server, key, &r.relay.token, transport, b"none").await;
+    let mut relay = endpoint.home_relay_status();
+    until("a refusal", || {
+        let relay = iroh::Watcher::get(&mut relay);
+        assert!(!relay.iter().any(|r| r.is_connected()));
+        relay.iter().any(|r| r.auth_denied_reason() == Some("full"))
+    })
+    .await;
+    // There is room when somebody leaves.
+    drop(hosts);
+    timeout(Duration::from_secs(30), endpoint.online()).await.unwrap();
+}
+
 /// Without TLS there is an answer, and then the connection is over.
 #[tokio::test(flavor = "multi_thread")]
 async fn plain_connections_do_not_stay() {
