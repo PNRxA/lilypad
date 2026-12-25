@@ -2,7 +2,7 @@ use crate::{
     Error, HostId, Peer, PeerId, PeerTable,
     net::Directory,
     tunnel::pump,
-    wire::{Code, HEARTBEAT, Registered, alpn, alpn_for_nobody},
+    wire::{Code, FORGET, HEARTBEAT, Registered, alpn, alpn_for_nobody},
 };
 use iroh::{
     Endpoint, EndpointId, SecretKey, Watcher,
@@ -47,6 +47,10 @@ const LAST_CHANCE: Duration = Duration::from_secs(5);
 const KNOWN: usize = 100_000;
 const HELLO_TIME: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_secs(3);
+/// The most between attempts if the server has no room for us, as asking more often only takes from what others at the
+/// same address may ask. A host that the server knows has to be heard in time, or it is forgotten.
+const RETRY_AT_MOST: Duration = Duration::from_secs(60);
+const RETRY_AT_MOST_LISTED: Duration = Duration::from_secs(15);
 /// Tokens are good for much longer.
 const RENEW: Duration = Duration::from_secs(3600);
 /// For what is still on its way when the host closes.
@@ -528,11 +532,13 @@ impl Host {
             tracing::debug!("not online: {e:?}");
             state.show(HostStatus::Retrying(e));
         };
+        let mut no_room = 0;
         let (round, first) = loop {
             let answer = tokio::select! {
                 _ = stop.cancelled() => return Ok(()),
                 answer = self.register(&key, state) => answer,
             };
+            no_room = if is_no_room(&answer.1) { no_room + 1 } else { 0 };
             match answer.1 {
                 Ok(first) => break (answer.0, first),
                 Err(e @ (Error::Local(_) | Error::ServerNotTrusted)) => return Err(e),
@@ -540,7 +546,7 @@ impl Host {
             }
             tokio::select! {
                 _ = stop.cancelled() => return Ok(()),
-                _ = sleep(RETRY) => {}
+                _ = sleep(pause(no_room, false)) => {}
             }
         };
 
@@ -558,6 +564,10 @@ impl Host {
         // From the directory since the relay is gone, and not tried yet. So there is at most one new way to the relay for
         // each answer, and none if the old token still does.
         let mut fresh = None;
+        // When the server has last had us on its list, and with which round.
+        let mut listed = (round, Instant::now());
+        // Times in a row that it had no room.
+        let mut no_room = 0;
         let mut next = tokio::time::Instant::now() + HEARTBEAT;
         let mut linked_by = Some(next);
         let host = Arc::new(self);
@@ -609,22 +619,28 @@ impl Host {
                     }
                     Err(_) => return Err(Error::Local("the network endpoint stopped".into())),
                 },
-                _ = state.renew.notified() => (next, ask_again) = (tokio::time::Instant::now(), true),
+                _ = state.renew.notified() => {
+                    no_room = 0;
+                    (next, ask_again) = (tokio::time::Instant::now(), true);
+                }
                 _ = sleep_until(next), if asking.is_none() => {
                     ask_again = false;
                     asking = Some(Box::pin(host.register(&key, state)));
                 }
                 answer = async { asking.as_mut().expect("checked").await }, if asking.is_some() => {
                     asking = None;
+                    no_room = if is_no_room(&answer.1) { no_room + 1 } else { 0 };
+                    let known = listed.0 == state.round() && listed.1.elapsed() < FORGET;
                     let wait = if ask_again {
                         Duration::ZERO
                     } else if answer.1.is_ok() {
                         HEARTBEAT
                     } else {
-                        RETRY
+                        pause(no_room, known)
                     };
                     next = tokio::time::Instant::now() + wait;
                     if let Ok(r) = &answer.1 {
+                        listed = (answer.0, Instant::now());
                         link.learn(&r.relay);
                         // One that was asked for before the relay was gone may be as old as that.
                         fresh = (!linked && !ask_again).then(|| r.relay.clone());
@@ -849,6 +865,20 @@ impl Drop for Forget<'_> {
     }
 }
 
+fn is_no_room<T>(answer: &Result<T, Error>) -> bool {
+    matches!(answer, Err(Error::TooManyAttempts | Error::ServerFull))
+}
+
+/// Until the next attempt, after so many in a row for which there was no room. Not to the second: hosts at the same
+/// address would all come at the same time.
+fn pause(no_room: u32, listed: bool) -> Duration {
+    let Some(doublings) = no_room.checked_sub(1) else { return RETRY };
+    let most = if listed { RETRY_AT_MOST_LISTED } else { RETRY_AT_MOST };
+    let longest = (RETRY * 2u32.pow(doublings.min(10))).min(most);
+    let part = SecretKey::generate().to_bytes()[0];
+    longest.mul_f64(0.75 + f64::from(part) / 1024.0)
+}
+
 /// Older servers take what they do not know for a wrong signature.
 fn refused(e: Error, round: u64, relay_only: bool) -> Error {
     match e {
@@ -944,6 +974,22 @@ mod tests {
         assert_eq!(refused(local(), 1, false), Error::ServerTooOld);
         assert_eq!(refused(local(), 0, false), local());
         assert_eq!(refused(Error::ServerFull, 1, true), Error::ServerFull);
+    }
+
+    #[test]
+    fn a_full_server_is_asked_less_often() {
+        assert!(!is_no_room(&Err::<(), _>(Error::ServerUnreachable)) && !is_no_room(&Ok(())));
+        assert!(is_no_room(&Err::<(), _>(Error::ServerFull)));
+        assert_eq!((pause(0, false), pause(0, true)), (RETRY, RETRY));
+        let within = |n, listed, most: u64| {
+            let most = Duration::from_secs(most);
+            (0..100).all(|_| (most * 3 / 4..=most).contains(&pause(n, listed)))
+        };
+        assert!(within(1, false, 3) && within(2, false, 6) && within(4, false, 24));
+        assert!(within(6, false, 60) && within(u32::MAX, false, 60));
+        assert!(within(1, true, 3) && within(4, true, 15) && within(u32::MAX, true, 15));
+        // Several attempts before the server forgets it.
+        assert!(HEARTBEAT + RETRY_AT_MOST_LISTED * 3 < FORGET);
     }
 
     #[test]
