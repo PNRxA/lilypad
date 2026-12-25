@@ -2,14 +2,16 @@
 //!
 //! Codes are a keyed hash of the host's key, with a secret that only this server has: nobody can compute the
 //! code of a key without asking, and asking is limited. After a restart hosts report back and get the same
-//! codes. Those of permanent hosts are written down, so that they stay theirs while they are offline.
+//! codes. Those of permanent hosts are written down, so that they stay theirs while they are offline, and also if
+//! the server gets another key.
 
 use crate::limits::{Meter, PER_NETWORK, Rate, customer, lock, network};
 use iroh::{EndpointId, SecretKey};
 use lilypad::{Code, wire::*};
 use std::{
     collections::HashMap,
-    fs, io,
+    fs,
+    io::{self, Write},
     net::IpAddr,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -61,16 +63,34 @@ impl Default for Limits {
 /// not before this many days. Without a free place a host still gets its code, only not held.
 const KEPT: usize = 10_000;
 const KEPT_DAYS: u64 = 60;
+/// Codes to try for a host before giving up.
+const CHOICES: u8 = 4;
 
 fn today() -> u64 {
     unix_time() / 86_400
 }
 
-#[derive(Default)]
+/// Who a code is held for.
+#[derive(PartialEq)]
+struct Holder {
+    id: EndpointId,
+    /// The day it was last online.
+    day: u64,
+    /// Not known if an older server has written it down, until the host is back.
+    game: Option<String>,
+}
+
+impl Holder {
+    fn may_be(&self, id: &EndpointId, game: &str) -> bool {
+        self.id == *id && self.game.as_deref().is_none_or(|g| g == game)
+    }
+}
+
 struct Kept {
-    /// With the day it was last online.
-    codes: HashMap<Code, (EndpointId, u64)>,
+    codes: HashMap<Code, Holder>,
     changed: bool,
+    /// It is full, and the log says so.
+    warned: bool,
 }
 
 struct Host {
@@ -91,6 +111,8 @@ pub struct Directory {
     hosts: Mutex<HashMap<Code, Host>>,
     kept: Mutex<Kept>,
     file: Option<PathBuf>,
+    /// Only one at a time writes the file.
+    saving: Mutex<()>,
     requests: Meter,
     new_hosts: Meter,
     misses: Meter,
@@ -125,23 +147,30 @@ impl Directory {
             network_joins: Meter::new(limits.network_joins),
             udp: (udp_port, key.public()),
             limits,
-            kept: Mutex::new(Kept { codes, changed: false }),
+            kept: Mutex::new(Kept { codes, changed: false, warned: false }),
             file,
+            saving: Mutex::default(),
         })
     }
 
     /// Writes down which codes are held, if that has changed.
     pub fn save(&self) -> io::Result<()> {
         let Some(file) = &self.file else { return Ok(()) };
+        let _saving = lock(&self.saving);
         let text: String = {
             let mut kept = lock(&self.kept);
             if !std::mem::take(&mut kept.changed) {
                 return Ok(());
             }
-            kept.codes.iter().map(|(code, (id, day))| format!("{code} {id} {day}\n")).collect()
+            // Servers before 0.1.7 read the first three and ignore the rest of the line.
+            let line = |(code, h): (&Code, &Holder)| match &h.game {
+                Some(game) => format!("{code} {} {} {game}\n", h.id, h.day),
+                None => format!("{code} {} {}\n", h.id, h.day),
+            };
+            kept.codes.iter().map(line).collect()
         };
         let new = file.with_extension("new");
-        let written = fs::write(&new, text).and_then(|()| fs::rename(&new, file));
+        let written = write(&new, &text).and_then(|()| fs::rename(&new, file));
         if written.is_err() {
             lock(&self.kept).changed = true;
         }
@@ -149,17 +178,41 @@ impl Directory {
     }
 
     /// Holds this code for this host from now on.
-    fn keep(&self, code: Code, id: EndpointId) {
+    fn keep(&self, code: Code, id: EndpointId, game: &str) {
         let mut kept = lock(&self.kept);
         let today = today();
         if kept.codes.len() >= KEPT && !kept.codes.contains_key(&code) {
-            let oldest = kept.codes.iter().map(|(c, (_, day))| (*day, *c)).min_by_key(|(day, _)| *day);
+            let oldest = kept.codes.iter().map(|(c, h)| (h.day, *c)).min_by_key(|(day, _)| *day);
             match oldest {
                 Some((day, c)) if day + KEPT_DAYS < today => drop(kept.codes.remove(&c)),
-                _ => return,
+                _ => {
+                    if !std::mem::replace(&mut kept.warned, true) {
+                        tracing::warn!(
+                            "{KEPT} codes are held: those of more hosts are not while they are offline"
+                        );
+                    }
+                    return;
+                }
             }
         }
-        kept.changed |= kept.codes.insert(code, (id, today)) != Some((id, today));
+        let holder = || Holder { id, day: today, game: Some(game.into()) };
+        kept.changed |= kept.codes.insert(code, holder()) != Some(holder());
+    }
+
+    /// The code that is held for this host and game. It may be another one than the hash says: if that was taken
+    /// at the time, or the server had another key.
+    fn held(&self, id: &EndpointId, game: &str) -> Option<Code> {
+        let kept = lock(&self.kept);
+        let known = kept.codes.iter().find(|(_, h)| h.id == *id && h.game.as_deref() == Some(game));
+        // If the game is not written down, the hash tells which one a code is for.
+        let mut hashes = (0..CHOICES).map(|nth| self.code(id, game, 0, nth));
+        known
+            .map(|(code, _)| *code)
+            .or_else(|| hashes.find(|c| kept.codes.get(c).is_some_and(|h| h.may_be(id, game))))
+    }
+
+    pub fn count_kept(&self) -> usize {
+        lock(&self.kept).codes.len()
     }
 
     pub fn may_ask(&self, ip: IpAddr) -> bool {
@@ -226,7 +279,7 @@ impl Directory {
                 }
                 h.relay_only = r.relay_only;
                 if r.keep {
-                    self.keep(code, r.host);
+                    self.keep(code, r.host, &r.game);
                 }
                 return answer(code);
             }
@@ -243,20 +296,22 @@ impl Directory {
         if hosts.len() >= self.limits.hosts {
             return Err(Refusal::Full);
         }
-        for nth in 0..4 {
-            let code = self.code(&r.host, &r.game, r.round, nth);
+        // Hosts that ask for another code do not want the one that is held.
+        let held = if r.round == 0 { self.held(&r.host, &r.game) } else { None };
+        let hashes = (0..CHOICES).map(|nth| self.code(&r.host, &r.game, r.round, nth));
+        for code in held.into_iter().chain(hashes) {
             // Whoever has a code keeps it, online or not. The newcomer gets another one.
-            let reserved = lock(&self.kept).codes.get(&code).is_some_and(|(id, _)| *id != r.host);
+            let reserved = lock(&self.kept).codes.get(&code).is_some_and(|h| !h.may_be(&r.host, &r.game));
             if reserved || hosts.contains_key(&code) {
                 continue;
             }
             tracing::info!(game = r.game, hosts = hosts.len() + 1, "host {} is online", r.host.fmt_short());
             let (id, game, version, round) = (r.host, r.game, r.version, r.round);
             let (relay_only, seen) = (r.relay_only, Instant::now());
-            hosts.insert(code, Host { id, game, version, round, relay_only, ip, seen });
             if r.keep {
-                self.keep(code, r.host);
+                self.keep(code, id, &game);
             }
+            hosts.insert(code, Host { id, game, version, round, relay_only, ip, seen });
             return answer(code);
         }
         Err(Refusal::Full)
@@ -268,8 +323,12 @@ impl Directory {
         }
         Self::timely(c.time)?;
         let mut hosts = lock(&self.hosts);
+        let before = hosts.len();
         hosts.retain(|_, h| h.id != c.host);
-        tracing::info!(hosts = hosts.len(), "host {} closed", c.host.fmt_short());
+        // Anybody can close what is not there, as often as they like.
+        if hosts.len() < before {
+            tracing::info!(hosts = hosts.len(), "host {} closed", c.host.fmt_short());
+        }
         Ok(())
     }
 
@@ -329,19 +388,43 @@ impl Directory {
     }
 }
 
-fn read(file: &Path) -> io::Result<HashMap<Code, (EndpointId, u64)>> {
-    let text = match fs::read_to_string(file) {
+/// For our eyes only, and on the disk when this returns: the file it replaces is gone afterwards.
+fn write(file: &Path, text: &str) -> io::Result<()> {
+    // One that was left behind keeps its permissions.
+    let _ = fs::remove_file(file);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(file)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
+}
+
+/// Every line has code, key, day and game. The game is missing if the server was older.
+fn read(file: &Path) -> io::Result<HashMap<Code, Holder>> {
+    let text = match fs::read(file) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
         text => text?,
     };
     let entry = |line: &str| {
-        let mut words = line.split(' ');
+        let mut words = line.splitn(4, ' ');
         let mut next = || words.next();
-        Some((next()?.parse().ok()?, (next()?.parse().ok()?, next()?.parse().ok()?)))
+        let (code, id, day) = (next()?.parse().ok()?, next()?.parse().ok()?, next()?.parse().ok()?);
+        let game = next().filter(|g| valid_game(g)).map(String::from);
+        Some((code, Holder { id, day, game }))
     };
-    text.lines()
-        .map(|l| entry(l).ok_or_else(|| io::Error::other(format!("{} is damaged", file.display()))))
-        .collect()
+    let text = String::from_utf8_lossy(&text);
+    let codes: HashMap<_, _> = text.lines().filter_map(entry).collect();
+    // One host that loses its code is better than none that can play.
+    let damaged = text.lines().filter(|l| entry(l).is_none()).count();
+    if damaged > 0 {
+        tracing::warn!(
+            "{} is damaged: {damaged} of its lines make no sense and are left out",
+            file.display()
+        );
+    }
+    Ok(codes)
 }
 
 #[cfg(test)]
@@ -408,19 +491,101 @@ mod tests {
 
         // Held while offline, also after a restart: players find nobody rather than somebody else.
         let d = open();
-        d.keep(contested, first.public());
+        d.keep(contested, first.public(), "a");
         d.save().unwrap();
         let d = open();
         assert_eq!(register(&d, &second, true), other);
         assert_eq!(find(&d, contested), None);
 
         // Only for those that ask for it.
-        assert_eq!(lock(&d.kept).codes.len(), 2);
+        assert_eq!(d.count_kept(), 2);
         register(&d, &SecretKey::generate(), false);
-        assert_eq!(lock(&d.kept).codes.len(), 2);
-        fs::write(&file, "junk").unwrap();
-        assert!(Directory::new(&first, Limits::default(), 1, Some(file.clone())).is_err());
+        assert_eq!(d.count_kept(), 2);
         fs::remove_file(&file).unwrap();
+    }
+
+    /// A directory that has read this, and the file.
+    fn with_codes(name: &str, key: u8, text: impl AsRef<[u8]>) -> (Directory, PathBuf) {
+        let file = std::env::temp_dir().join(format!("lilypad-{name}-{}", std::process::id()));
+        fs::write(&file, text).unwrap();
+        let key = SecretKey::from_bytes(&[key; 32]);
+        (Directory::new(&key, Limits::default(), 5459, Some(file.clone())).unwrap(), file)
+    }
+    fn dedicated(d: &Directory, host: &SecretKey, game: &str) -> Code {
+        d.register(Register::new(host, game, "1", true, 0, unix_time()), ip(1)).ok().unwrap().code
+    }
+
+    #[test]
+    fn held_codes_survive_another_server_key() {
+        let host = SecretKey::generate();
+        let (d, file) = with_codes("rekeyed", 3, "");
+        let codes = ["a", "b"].map(|game| dedicated(&d, &host, game));
+        d.save().unwrap();
+        #[cfg(unix)]
+        {
+            let mode = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&file).unwrap().permissions());
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let text = fs::read(&file).unwrap();
+        let (d, _) = with_codes("rekeyed", 4, &text);
+        assert_ne!(codes[0], d.code(&host.public(), "a", 0, 0), "the hash says something else now");
+        assert_eq!(["b", "a"].map(|game| dedicated(&d, &host, game)), [codes[1], codes[0]]);
+        assert_eq!(d.count_kept(), 2);
+        // Not what the hash would say, and still nobody else's.
+        let (d, _) = with_codes("rekeyed", 4, &text);
+        lock(&d.kept).codes.get_mut(&codes[0]).unwrap().id = SecretKey::generate().public();
+        assert_ne!(dedicated(&d, &host, "a"), codes[0]);
+        fs::remove_file(&file).unwrap();
+    }
+
+    /// The first choice was taken when the host came for the first time, and is free now.
+    #[test]
+    fn a_second_choice_stays() {
+        let host = SecretKey::generate();
+        let (d, _) = with_codes("second", 3, "");
+        let second = d.code(&host.public(), "a", 0, 1);
+        // Written by an older server, so without the game; that is learned when the host is back.
+        let (d, file) = with_codes("second", 3, format!("{second} {} {}\n", host.public(), today() - 1));
+        let other = dedicated(&d, &host, "b");
+        assert_ne!(other, second, "held for another game of the same host");
+        assert_eq!(dedicated(&d, &host, "a"), second);
+        d.save().unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        let mut lines: Vec<_> = text.lines().map(String::from).collect();
+        let mut expected = [(second, "a"), (other, "b")]
+            .map(|(c, game)| format!("{c} {} {} {game}", host.public(), today()));
+        lines.sort();
+        expected.sort();
+        assert_eq!(lines, expected);
+        fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn damaged_lines_are_left_out() {
+        let host = SecretKey::generate();
+        let (d, _) = with_codes("damaged", 3, "");
+        let code = d.code(&host.public(), "a", 0, 0);
+        let mut text = format!("junk\n{code} {} {} a\n", host.public(), today()).into_bytes();
+        text.extend(b"\xff\xfe\n7K3M-QX9D ");
+        let (d, file) = with_codes("damaged", 3, text);
+        assert_eq!(d.count_kept(), 1);
+        assert_eq!(d.held(&host.public(), "a"), Some(code));
+        fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn unused_codes_make_room() {
+        let d = directory(Limits::default());
+        let holder = |day| Holder { id: SecretKey::from_bytes(&[8; 32]).public(), day, game: None };
+        let nth = |n: usize| Code::from_hash(blake3::hash(&n.to_be_bytes()).as_bytes());
+        lock(&d.kept).codes.extend((0..KEPT).map(|n| (nth(n), holder(today()))));
+        let host = SecretKey::generate();
+        let code = dedicated(&d, &host, "a");
+        assert!(!lock(&d.kept).codes.contains_key(&code) && lock(&d.kept).warned);
+        lock(&d.kept).codes.insert(nth(7), holder(today() - KEPT_DAYS - 1));
+        assert_eq!(dedicated(&d, &host, "a"), code);
+        assert!(lock(&d.kept).codes.contains_key(&code) && !lock(&d.kept).codes.contains_key(&nth(7)));
+        assert_eq!(d.count_kept(), KEPT);
     }
 
     #[test]
