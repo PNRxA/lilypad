@@ -2,14 +2,16 @@
 //!
 //! Codes are a keyed hash of the host's key, with a secret that only this server has: nobody can compute the
 //! code of a key without asking, and asking is limited. After a restart hosts report back and get the same
-//! codes. Those of permanent hosts are written down, so that they stay theirs while they are offline.
+//! codes. Those of permanent hosts are written down, so that they stay theirs while they are offline, and also if
+//! the server gets another key.
 
-use crate::limits::{Meter, Rate, customer, lock, network};
+use crate::limits::{Meter, PER_NETWORK, Rate, customer, lock, network};
 use iroh::{EndpointId, SecretKey};
 use lilypad::{Code, wire::*};
 use std::{
     collections::HashMap,
-    fs, io,
+    fs,
+    io::{self, Write},
     net::IpAddr,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -23,7 +25,7 @@ const TOKEN_TIME: u64 = 48 * 3600;
 
 #[derive(Clone, Debug)]
 pub struct Limits {
-    /// Hosts in total and per address.
+    /// Hosts in total and per address. A network may have a few times as many.
     pub hosts: usize,
     pub hosts_per_ip: usize,
     /// New hosts per address.
@@ -35,6 +37,9 @@ pub struct Limits {
     pub all_misses: Rate,
     /// Networks that have missed this recently have to wait while `all_misses` is used up.
     pub calm: Duration,
+    /// Successful joins per address and per network: each gives out a token for the relay.
+    pub joins: Rate,
+    pub network_joins: Rate,
 }
 
 impl Default for Limits {
@@ -48,6 +53,8 @@ impl Default for Limits {
             misses: rate(10, 6_000),
             all_misses: rate(2000, 10),
             calm: Duration::from_secs(60),
+            joins: rate(30, 2_000),
+            network_joins: rate(120, 500),
         }
     }
 }
@@ -56,16 +63,34 @@ impl Default for Limits {
 /// not before this many days. Without a free place a host still gets its code, only not held.
 const KEPT: usize = 10_000;
 const KEPT_DAYS: u64 = 60;
+/// Codes to try for a host before giving up.
+const CHOICES: u8 = 4;
 
 fn today() -> u64 {
     unix_time() / 86_400
 }
 
-#[derive(Default)]
+/// Who a code is held for.
+#[derive(PartialEq)]
+struct Holder {
+    id: EndpointId,
+    /// The day it was last online.
+    day: u64,
+    /// Not known if an older server has written it down, until the host is back.
+    game: Option<String>,
+}
+
+impl Holder {
+    fn may_be(&self, id: &EndpointId, game: &str) -> bool {
+        self.id == *id && self.game.as_deref().is_none_or(|g| g == game)
+    }
+}
+
 struct Kept {
-    /// With the day it was last online.
-    codes: HashMap<Code, (EndpointId, u64)>,
+    codes: HashMap<Code, Holder>,
     changed: bool,
+    /// It is full, and the log says so.
+    warned: bool,
 }
 
 struct Host {
@@ -86,11 +111,15 @@ pub struct Directory {
     hosts: Mutex<HashMap<Code, Host>>,
     kept: Mutex<Kept>,
     file: Option<PathBuf>,
+    /// Only one at a time writes the file.
+    saving: Mutex<()>,
     requests: Meter,
     new_hosts: Meter,
     misses: Meter,
     all_misses: Meter,
     network_misses: Meter,
+    joins: Meter,
+    network_joins: Meter,
     udp: (u16, EndpointId),
 }
 
@@ -114,25 +143,34 @@ impl Directory {
             misses: Meter::new(limits.misses),
             all_misses: Meter::new(limits.all_misses),
             network_misses: Meter::new(Rate { burst: 1, every: limits.calm }),
+            joins: Meter::new(limits.joins),
+            network_joins: Meter::new(limits.network_joins),
             udp: (udp_port, key.public()),
             limits,
-            kept: Mutex::new(Kept { codes, changed: false }),
+            kept: Mutex::new(Kept { codes, changed: false, warned: false }),
             file,
+            saving: Mutex::default(),
         })
     }
 
     /// Writes down which codes are held, if that has changed.
     pub fn save(&self) -> io::Result<()> {
         let Some(file) = &self.file else { return Ok(()) };
+        let _saving = lock(&self.saving);
         let text: String = {
             let mut kept = lock(&self.kept);
             if !std::mem::take(&mut kept.changed) {
                 return Ok(());
             }
-            kept.codes.iter().map(|(code, (id, day))| format!("{code} {id} {day}\n")).collect()
+            // Servers before 0.2.0 read the first three and ignore the rest of the line.
+            let line = |(code, h): (&Code, &Holder)| match &h.game {
+                Some(game) => format!("{code} {} {} {game}\n", h.id, h.day),
+                None => format!("{code} {} {}\n", h.id, h.day),
+            };
+            kept.codes.iter().map(line).collect()
         };
         let new = file.with_extension("new");
-        let written = fs::write(&new, text).and_then(|()| fs::rename(&new, file));
+        let written = write(&new, &text).and_then(|()| fs::rename(&new, file));
         if written.is_err() {
             lock(&self.kept).changed = true;
         }
@@ -140,17 +178,41 @@ impl Directory {
     }
 
     /// Holds this code for this host from now on.
-    fn keep(&self, code: Code, id: EndpointId) {
+    fn keep(&self, code: Code, id: EndpointId, game: &str) {
         let mut kept = lock(&self.kept);
         let today = today();
         if kept.codes.len() >= KEPT && !kept.codes.contains_key(&code) {
-            let oldest = kept.codes.iter().map(|(c, (_, day))| (*day, *c)).min_by_key(|(day, _)| *day);
+            let oldest = kept.codes.iter().map(|(c, h)| (h.day, *c)).min_by_key(|(day, _)| *day);
             match oldest {
                 Some((day, c)) if day + KEPT_DAYS < today => drop(kept.codes.remove(&c)),
-                _ => return,
+                _ => {
+                    if !std::mem::replace(&mut kept.warned, true) {
+                        tracing::warn!(
+                            "{KEPT} codes are held: those of more hosts are not while they are offline"
+                        );
+                    }
+                    return;
+                }
             }
         }
-        kept.changed |= kept.codes.insert(code, (id, today)) != Some((id, today));
+        let holder = || Holder { id, day: today, game: Some(game.into()) };
+        kept.changed |= kept.codes.insert(code, holder()) != Some(holder());
+    }
+
+    /// The code that is held for this host and game. It may be another one than the hash says: if that was taken
+    /// at the time, or the server had another key.
+    fn held(&self, id: &EndpointId, game: &str) -> Option<Code> {
+        let kept = lock(&self.kept);
+        let known = kept.codes.iter().find(|(_, h)| h.id == *id && h.game.as_deref() == Some(game));
+        // If the game is not written down, the hash tells which one a code is for.
+        let mut hashes = (0..CHOICES).map(|nth| self.code(id, game, 0, nth));
+        known
+            .map(|(code, _)| *code)
+            .or_else(|| hashes.find(|c| kept.codes.get(c).is_some_and(|h| h.may_be(id, game))))
+    }
+
+    pub fn count_kept(&self) -> usize {
+        lock(&self.kept).codes.len()
     }
 
     pub fn may_ask(&self, ip: IpAddr) -> bool {
@@ -187,6 +249,15 @@ impl Directory {
         Code::from_hash(hash.finalize().as_bytes())
     }
 
+    /// May one more host be from there, besides this one?
+    fn has_room(&self, hosts: &HashMap<Code, Host>, ip: IpAddr, except: Option<Code>) -> bool {
+        let others = || hosts.iter().filter(|(c, _)| Some(**c) != except).map(|(_, h)| h.ip);
+        let each = self.limits.hosts_per_ip;
+        others().filter(|other| *other == ip).count() < each
+            && others().filter(|other| network(*other) == network(ip)).count()
+                < each.saturating_mul(PER_NETWORK)
+    }
+
     pub fn register(&self, r: Register, ip: IpAddr) -> Result<Registered, Refusal> {
         let odd = !valid_game(&r.game) || !valid_version(&r.version) || (r.keep && r.round > 0);
         if odd || !r.is_genuine() {
@@ -196,13 +267,19 @@ impl Directory {
         let ip = customer(ip);
         let answer = |code| Ok(Registered { code, relay: self.admit(r.host), renews: true });
         let mut hosts = lock(&self.hosts);
-        let known = hosts.iter_mut().find(|(_, h)| h.id == r.host && h.game == r.game);
-        if let Some((&code, h)) = known {
+        let known = hosts.iter().find(|(_, h)| h.id == r.host && h.game == r.game).map(|(code, _)| *code);
+        let moves = known.is_some_and(|code| self.has_room(&hosts, ip, Some(code)));
+        if let Some((code, h)) = known.and_then(|code| Some((code, hosts.get_mut(&code)?))) {
             if h.round == r.round {
-                (h.version, h.ip, h.seen) = (r.version, ip, Instant::now());
+                (h.version, h.seen) = (r.version, Instant::now());
+                // Where there is no room for it, it still counts at its old address, or moving would be a way
+                // around the limit. That is no reason to take a game offline.
+                if moves {
+                    h.ip = ip;
+                }
                 h.relay_only = r.relay_only;
                 if r.keep {
-                    self.keep(code, r.host);
+                    self.keep(code, r.host, &r.game);
                 }
                 return answer(code);
             }
@@ -213,28 +290,28 @@ impl Directory {
             // The old code is void, whatever becomes of the new one.
             hosts.remove(&code);
         }
-        if hosts.values().filter(|h| h.ip == ip).count() >= self.limits.hosts_per_ip
-            || !self.new_hosts.take(ip)
-        {
+        if !self.has_room(&hosts, ip, None) || !self.new_hosts.take(ip) {
             return Err(Refusal::TooMany);
         }
         if hosts.len() >= self.limits.hosts {
             return Err(Refusal::Full);
         }
-        for nth in 0..4 {
-            let code = self.code(&r.host, &r.game, r.round, nth);
+        // Hosts that ask for another code do not want the one that is held.
+        let held = if r.round == 0 { self.held(&r.host, &r.game) } else { None };
+        let hashes = (0..CHOICES).map(|nth| self.code(&r.host, &r.game, r.round, nth));
+        for code in held.into_iter().chain(hashes) {
             // Whoever has a code keeps it, online or not. The newcomer gets another one.
-            let reserved = lock(&self.kept).codes.get(&code).is_some_and(|(id, _)| *id != r.host);
+            let reserved = lock(&self.kept).codes.get(&code).is_some_and(|h| !h.may_be(&r.host, &r.game));
             if reserved || hosts.contains_key(&code) {
                 continue;
             }
             tracing::info!(game = r.game, hosts = hosts.len() + 1, "host {} is online", r.host.fmt_short());
             let (id, game, version, round) = (r.host, r.game, r.version, r.round);
             let (relay_only, seen) = (r.relay_only, Instant::now());
-            hosts.insert(code, Host { id, game, version, round, relay_only, ip, seen });
             if r.keep {
-                self.keep(code, r.host);
+                self.keep(code, id, &game);
             }
+            hosts.insert(code, Host { id, game, version, round, relay_only, ip, seen });
             return answer(code);
         }
         Err(Refusal::Full)
@@ -246,19 +323,29 @@ impl Directory {
         }
         Self::timely(c.time)?;
         let mut hosts = lock(&self.hosts);
+        let before = hosts.len();
         hosts.retain(|_, h| h.id != c.host);
-        tracing::info!(hosts = hosts.len(), "host {} closed", c.host.fmt_short());
+        // Anybody can close what is not there, as often as they like.
+        if hosts.len() < before {
+            tracing::info!(hosts = hosts.len(), "host {} closed", c.host.fmt_short());
+        }
         Ok(())
     }
 
     /// Guesses are what is limited here, so a miss of any kind costs. While many addresses guess, only those
     /// whose network has not are heard: right codes keep working for people who have nothing to do with it.
+    ///
+    /// Right codes have an allowance of their own, or one of them would be good for any number of tokens. All
+    /// allowances are looked at before the code is, so the answer tells nothing about it when one is used up.
     pub fn join(&self, j: Join, ip: IpAddr) -> Result<Found, Refusal> {
+        // Also keeps requests at the same time from sharing what is left.
+        let hosts = lock(&self.hosts);
         let calm = || self.all_misses.allows(EVERYONE) || self.network_misses.is_untouched(network(ip));
-        if !self.misses.allows(ip) || !calm() {
+        let may_join = self.joins.allows(ip) && self.network_joins.allows(network(ip));
+        if !self.misses.allows(ip) || !calm() || !may_join {
             return Err(Refusal::TooMany);
         }
-        let found = match lock(&self.hosts).get(&j.code) {
+        let found = match hosts.get(&j.code) {
             Some(h) if h.seen.elapsed() >= FORGET => Err(Refusal::NotFound),
             Some(h) if h.game != j.game => Err(Refusal::WrongGame),
             Some(h) if h.version != j.version => Err(Refusal::Version { host: h.version.clone() }),
@@ -271,6 +358,9 @@ impl Directory {
             self.misses.take(ip);
             self.all_misses.take(EVERYONE);
             self.network_misses.take(network(ip));
+        } else {
+            self.joins.take(ip);
+            self.network_joins.take(network(ip));
         }
         found.map(|(host, relay_only)| Found { host, relay: self.admit(j.guest), relay_only })
     }
@@ -298,19 +388,43 @@ impl Directory {
     }
 }
 
-fn read(file: &Path) -> io::Result<HashMap<Code, (EndpointId, u64)>> {
-    let text = match fs::read_to_string(file) {
+/// For our eyes only, and on the disk when this returns: the file it replaces is gone afterwards.
+fn write(file: &Path, text: &str) -> io::Result<()> {
+    // One that was left behind keeps its permissions.
+    let _ = fs::remove_file(file);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(file)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
+}
+
+/// Every line has code, key, day and game. The game is missing if the server was older.
+fn read(file: &Path) -> io::Result<HashMap<Code, Holder>> {
+    let text = match fs::read(file) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
         text => text?,
     };
     let entry = |line: &str| {
-        let mut words = line.split(' ');
+        let mut words = line.splitn(4, ' ');
         let mut next = || words.next();
-        Some((next()?.parse().ok()?, (next()?.parse().ok()?, next()?.parse().ok()?)))
+        let (code, id, day) = (next()?.parse().ok()?, next()?.parse().ok()?, next()?.parse().ok()?);
+        let game = next().filter(|g| valid_game(g)).map(String::from);
+        Some((code, Holder { id, day, game }))
     };
-    text.lines()
-        .map(|l| entry(l).ok_or_else(|| io::Error::other(format!("{} is damaged", file.display()))))
-        .collect()
+    let text = String::from_utf8_lossy(&text);
+    let codes: HashMap<_, _> = text.lines().filter_map(entry).collect();
+    // One host that loses its code is better than none that can play.
+    let damaged = text.lines().filter(|l| entry(l).is_none()).count();
+    if damaged > 0 {
+        tracing::warn!(
+            "{} is damaged: {damaged} of its lines make no sense and are left out",
+            file.display()
+        );
+    }
+    Ok(codes)
 }
 
 #[cfg(test)]
@@ -377,19 +491,101 @@ mod tests {
 
         // Held while offline, also after a restart: players find nobody rather than somebody else.
         let d = open();
-        d.keep(contested, first.public());
+        d.keep(contested, first.public(), "a");
         d.save().unwrap();
         let d = open();
         assert_eq!(register(&d, &second, true), other);
         assert_eq!(find(&d, contested), None);
 
         // Only for those that ask for it.
-        assert_eq!(lock(&d.kept).codes.len(), 2);
+        assert_eq!(d.count_kept(), 2);
         register(&d, &SecretKey::generate(), false);
-        assert_eq!(lock(&d.kept).codes.len(), 2);
-        fs::write(&file, "junk").unwrap();
-        assert!(Directory::new(&first, Limits::default(), 1, Some(file.clone())).is_err());
+        assert_eq!(d.count_kept(), 2);
         fs::remove_file(&file).unwrap();
+    }
+
+    /// A directory that has read this, and the file.
+    fn with_codes(name: &str, key: u8, text: impl AsRef<[u8]>) -> (Directory, PathBuf) {
+        let file = std::env::temp_dir().join(format!("lilypad-{name}-{}", std::process::id()));
+        fs::write(&file, text).unwrap();
+        let key = SecretKey::from_bytes(&[key; 32]);
+        (Directory::new(&key, Limits::default(), 5459, Some(file.clone())).unwrap(), file)
+    }
+    fn dedicated(d: &Directory, host: &SecretKey, game: &str) -> Code {
+        d.register(Register::new(host, game, "1", true, 0, unix_time()), ip(1)).ok().unwrap().code
+    }
+
+    #[test]
+    fn held_codes_survive_another_server_key() {
+        let host = SecretKey::generate();
+        let (d, file) = with_codes("rekeyed", 3, "");
+        let codes = ["a", "b"].map(|game| dedicated(&d, &host, game));
+        d.save().unwrap();
+        #[cfg(unix)]
+        {
+            let mode = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&file).unwrap().permissions());
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let text = fs::read(&file).unwrap();
+        let (d, _) = with_codes("rekeyed", 4, &text);
+        assert_ne!(codes[0], d.code(&host.public(), "a", 0, 0), "the hash says something else now");
+        assert_eq!(["b", "a"].map(|game| dedicated(&d, &host, game)), [codes[1], codes[0]]);
+        assert_eq!(d.count_kept(), 2);
+        // Not what the hash would say, and still nobody else's.
+        let (d, _) = with_codes("rekeyed", 4, &text);
+        lock(&d.kept).codes.get_mut(&codes[0]).unwrap().id = SecretKey::generate().public();
+        assert_ne!(dedicated(&d, &host, "a"), codes[0]);
+        fs::remove_file(&file).unwrap();
+    }
+
+    /// The first choice was taken when the host came for the first time, and is free now.
+    #[test]
+    fn a_second_choice_stays() {
+        let host = SecretKey::generate();
+        let (d, _) = with_codes("second", 3, "");
+        let second = d.code(&host.public(), "a", 0, 1);
+        // Written by an older server, so without the game; that is learned when the host is back.
+        let (d, file) = with_codes("second", 3, format!("{second} {} {}\n", host.public(), today() - 1));
+        let other = dedicated(&d, &host, "b");
+        assert_ne!(other, second, "held for another game of the same host");
+        assert_eq!(dedicated(&d, &host, "a"), second);
+        d.save().unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        let mut lines: Vec<_> = text.lines().map(String::from).collect();
+        let mut expected = [(second, "a"), (other, "b")]
+            .map(|(c, game)| format!("{c} {} {} {game}", host.public(), today()));
+        lines.sort();
+        expected.sort();
+        assert_eq!(lines, expected);
+        fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn damaged_lines_are_left_out() {
+        let host = SecretKey::generate();
+        let (d, _) = with_codes("damaged", 3, "");
+        let code = d.code(&host.public(), "a", 0, 0);
+        let mut text = format!("junk\n{code} {} {} a\n", host.public(), today()).into_bytes();
+        text.extend(b"\xff\xfe\n7K3M-QX9D ");
+        let (d, file) = with_codes("damaged", 3, text);
+        assert_eq!(d.count_kept(), 1);
+        assert_eq!(d.held(&host.public(), "a"), Some(code));
+        fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn unused_codes_make_room() {
+        let d = directory(Limits::default());
+        let holder = |day| Holder { id: SecretKey::from_bytes(&[8; 32]).public(), day, game: None };
+        let nth = |n: usize| Code::from_hash(blake3::hash(&n.to_be_bytes()).as_bytes());
+        lock(&d.kept).codes.extend((0..KEPT).map(|n| (nth(n), holder(today()))));
+        let host = SecretKey::generate();
+        let code = dedicated(&d, &host, "a");
+        assert!(!lock(&d.kept).codes.contains_key(&code) && lock(&d.kept).warned);
+        lock(&d.kept).codes.insert(nth(7), holder(today() - KEPT_DAYS - 1));
+        assert_eq!(dedicated(&d, &host, "a"), code);
+        assert!(lock(&d.kept).codes.contains_key(&code) && !lock(&d.kept).codes.contains_key(&nth(7)));
+        assert_eq!(d.count_kept(), KEPT);
     }
 
     #[test]
@@ -463,6 +659,41 @@ mod tests {
         assert_eq!((0..4).filter(|_| new(&d, 1).is_none()).count(), 3);
         assert!(new(&d, 2).is_none() && new(&d, 2).is_none());
         assert!(matches!(new(&d, 2), Some(Refusal::Full)) && d.is_full());
+
+        // A network has room for four times as many as an address.
+        let d = directory(Limits { hosts_per_ip: 3, ..Default::default() });
+        assert_eq!((0..40).filter(|n| new(&d, n % 10).is_none()).count(), 12);
+        let elsewhere = Register::new(&SecretKey::generate(), "a", "1", false, 0, unix_time());
+        assert!(d.register(elsewhere, [198, 51, 100, 1].into()).is_ok());
+    }
+
+    /// Hosts whose address changes stay online, but do not get around the limits.
+    #[test]
+    fn moving_hosts_are_counted_where_there_is_room() {
+        let d = directory(Limits { hosts_per_ip: 1, ..Default::default() });
+        let register = |host: &SecretKey, from: IpAddr| {
+            d.register(Register::new(host, "a", "1", false, 0, unix_time()), from).map(|r| r.code).ok()
+        };
+        let counted = |code| lock(&d.hosts)[&code].ip;
+        let far = |n| IpAddr::from([198, 51, 100, n]);
+        let (a, b) = (SecretKey::generate(), SecretKey::generate());
+        let (code, _) = (register(&a, ip(1)).unwrap(), register(&b, ip(2)).unwrap());
+        assert_eq!(register(&a, ip(2)), Some(code), "still online");
+        assert_eq!(counted(code), ip(1), "no room for two at that address");
+        assert_eq!(register(&a, ip(3)), Some(code));
+        assert_eq!(counted(code), ip(3));
+
+        for n in 0..4 {
+            register(&SecretKey::generate(), far(n)).unwrap();
+        }
+        assert_eq!(register(&a, far(9)), Some(code));
+        assert_eq!(counted(code), ip(3), "nor in that network");
+        // Within a full network it may move.
+        assert!(register(&SecretKey::generate(), ip(4)).is_some());
+        assert!(register(&SecretKey::generate(), ip(5)).is_some());
+        assert!(register(&SecretKey::generate(), ip(6)).is_none());
+        assert_eq!(register(&a, ip(7)), Some(code));
+        assert_eq!(counted(code), ip(7));
     }
 
     #[test]
@@ -477,9 +708,40 @@ mod tests {
         }
         assert!(matches!(guess(11, 7), Refusal::TooMany));
         assert!(matches!(d.join(join(code, "a", "1"), ip(7)), Err(Refusal::TooMany)), "no oracle either");
-        for _ in 0..50 {
-            assert!(d.join(join(code, "a", "1"), ip(8)).is_ok(), "right codes cost nothing");
+        for _ in 0..30 {
+            assert!(d.join(join(code, "a", "1"), ip(8)).is_ok(), "right codes do not count as guesses");
         }
+    }
+
+    #[test]
+    fn right_codes_are_not_good_for_any_number_of_tokens() {
+        let slow = |burst| Rate { burst, every: Duration::from_secs(3600) };
+        let d = directory(Limits { joins: slow(3), network_joins: slow(5), ..Default::default() });
+        let host = SecretKey::generate();
+        let code =
+            d.register(Register::new(&host, "a", "1", false, 0, unix_time()), ip(1)).ok().unwrap().code;
+        let nobody = Code::from_hash(&[1; 32]);
+        let ask = |code, version, from| d.join(join(code, "a", version), from).err();
+        let far = [198, 51, 100, 1].into();
+
+        // What does not succeed does not count.
+        for _ in 0..4 {
+            assert!(matches!(ask(nobody, "1", ip(2)), Some(Refusal::NotFound)));
+            assert!(matches!(ask(code, "2", ip(2)), Some(Refusal::Version { .. })));
+        }
+        assert_eq!((0..9).filter(|_| ask(code, "1", ip(2)).is_none()).count(), 3);
+        // From then on every code looks the same, and guessing is over as well.
+        for code in [code, nobody] {
+            assert!(matches!(ask(code, "1", ip(2)), Some(Refusal::TooMany)));
+            assert!(matches!(ask(code, "2", ip(2)), Some(Refusal::TooMany)));
+        }
+        assert_eq!(
+            (3..9).filter(|n| ask(code, "1", ip(*n)).is_none()).count(),
+            2,
+            "what the network has left"
+        );
+        assert!(matches!(ask(nobody, "1", ip(9)), Some(Refusal::TooMany)));
+        assert!(ask(code, "1", far).is_none());
     }
 
     /// However many guess, others can still join.
@@ -501,7 +763,7 @@ mod tests {
         }
         assert_eq!(guesses, 20, "then their network as a whole has to wait");
         assert!(d.join(join(code, "a", "1"), ip(8)).is_ok());
-        assert!(d.join(join(code, "a", "1"), ip(8)).is_ok(), "right codes still cost nothing");
+        assert!(d.join(join(code, "a", "1"), ip(8)).is_ok(), "right codes are no guesses");
         assert!(matches!(d.join(join(nobody, "a", "1"), ip(8)), Err(Refusal::NotFound)));
         assert!(matches!(d.join(join(code, "a", "1"), ip(9)), Err(Refusal::TooMany)), "one try per network");
     }

@@ -3,7 +3,7 @@ use clap::{Args, Parser, Subcommand};
 use lilypad_server::{Budget, Config, Server, Tls};
 use std::{
     io::{Read, Write},
-    net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
     path::PathBuf,
     time::Duration,
 };
@@ -31,8 +31,11 @@ struct Options {
     /// The port, both TCP and UDP
     #[arg(long, env = "LILYPAD_PORT", default_value_t = lilypad::wire::DEFAULT_PORT, global = true)]
     port: u16,
-    #[arg(long, env = "LILYPAD_BIND", default_value_t = Ipv6Addr::UNSPECIFIED.into(), hide_default_value = true)]
+    #[arg(long, env = "LILYPAD_BIND", default_value_t = Ipv6Addr::UNSPECIFIED.into(), hide_default_value = true, global = true)]
     bind: IpAddr,
+    /// The address for UDP, if it is not the same as --bind: a reverse proxy does not pass it on
+    #[arg(long, env = "LILYPAD_UDP_BIND")]
+    udp_bind: Option<IpAddr>,
     /// Where the server keeps its key and codes. If this is lost, its address and all codes change
     #[arg(long, env = "LILYPAD_DATA", default_value = "data", global = true)]
     data: PathBuf,
@@ -74,7 +77,7 @@ fn main() -> Result<()> {
         .init();
     let Cli { command, options } = Cli::parse();
     if let Some(Command::Health) = command {
-        return health(options.port);
+        return health(options.bind, options.port);
     }
     let key = options.data.join("server.key");
     let key = lilypad::identity(&key).with_context(|| format!("cannot use {}", key.display()))?;
@@ -90,6 +93,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     config.codes = Some(options.data.join("codes.txt"));
+    config.udp_bind = options.udp_bind;
     config.public_udp_port = options.public_udp_port;
     config.limits.hosts = options.max_hosts;
     config.limits.hosts_per_ip = options.max_hosts_per_ip;
@@ -120,9 +124,16 @@ async fn run(config: Config, public_host: &str) -> Result<()> {
     Ok(())
 }
 
-fn health(port: u16) -> Result<()> {
+fn health(bind: IpAddr, port: u16) -> Result<()> {
     let wait = Some(Duration::from_secs(3));
-    let mut tcp = TcpStream::connect(("127.0.0.1", port))?;
+    let ip = match bind {
+        IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
+        IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    };
+    // Without IPv6 the server listens on IPv4 only.
+    let places = [ip, Ipv4Addr::LOCALHOST.into()].map(|ip| SocketAddr::new(ip, port));
+    let mut tcp = TcpStream::connect(&places[..])?;
     tcp.set_read_timeout(wait)?;
     tcp.set_write_timeout(wait)?;
     tcp.write_all(b"GET /healthz HTTP/1.0\r\n\r\n")?;
