@@ -42,6 +42,19 @@ pub struct Limits {
     pub token_time: Duration,
 }
 
+impl Limits {
+    /// So many hosts per address, and what else such an address needs: all of them come back at once after a restart of
+    /// the server, and then report regularly. Fewer than usual change nothing else.
+    pub fn allow_hosts_per_ip(&mut self, hosts: usize) {
+        let usual = Limits::default();
+        self.hosts_per_ip = hosts;
+        let hosts = u32::try_from(hosts).unwrap_or(u32::MAX);
+        let times = hosts.div_ceil(usual.hosts_per_ip as u32).clamp(1, 1000);
+        self.new_hosts.burst = usual.new_hosts.burst.max(hosts);
+        self.requests = Rate { burst: usual.requests.burst * times, every: usual.requests.every / times };
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         let rate = |burst, ms| Rate { burst, every: Duration::from_millis(ms) };
@@ -754,6 +767,32 @@ mod tests {
         }
         // Only those who have been there before.
         assert!(ask(&SecretKey::generate(), 1, far(9)).is_none());
+    }
+
+    /// 100 hosts at one address come back after a restart of the server, and report from then on.
+    #[test]
+    fn the_other_limits_follow_the_hosts_per_address() {
+        let mut limits = Limits::default();
+        let same = |a: &Limits, b: &Limits| {
+            let rates = |l: &Limits| [l.new_hosts, l.requests].map(|r| (r.burst, r.every));
+            rates(a) == rates(b)
+        };
+        for few in [0, 5, 20] {
+            limits.allow_hosts_per_ip(few);
+            assert!(limits.hosts_per_ip == few && same(&limits, &Limits::default()));
+        }
+        limits.allow_hosts_per_ip(usize::MAX);
+        assert!(directory(limits.clone()).may_ask(ip(1)), "nothing overflows");
+        limits.allow_hosts_per_ip(100);
+        let per_second = limits.requests.every.as_secs_f64().recip();
+        assert!(per_second >= 4.0 * 100.0 / FORGET.as_secs_f64());
+        let d = directory(limits);
+        let new = || {
+            let host = SecretKey::generate();
+            d.may_ask(ip(1))
+                && d.register(Register::new(&host, "a", "1", false, 0, unix_time()), ip(1)).is_ok()
+        };
+        assert_eq!((0..110).filter(|_| new()).count(), 100);
     }
 
     #[test]

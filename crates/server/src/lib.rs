@@ -99,6 +99,13 @@ impl Config {
             connections_per_ip: 64,
         }
     }
+
+    /// So many hosts per address, and enough of everything else for them. Each has a connection to the directory and one
+    /// to the relay.
+    pub fn allow_hosts_per_ip(&mut self, hosts: usize) {
+        self.limits.allow_hosts_per_ip(hosts);
+        self.connections_per_ip = hosts.saturating_mul(2).saturating_add(24).max(64);
+    }
 }
 
 const DRAINING: u8 = 1;

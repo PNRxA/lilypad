@@ -234,7 +234,8 @@ for every code, right or wrong.
 ### Other limits
 
 Limits per address count an IPv6 /64 as one. A network (IPv4 /24, IPv6 /48) may have four times as much as an address,
-so that nobody with many addresses gets everything:
+so that nobody with many addresses gets everything. With more than 20 games per address (`LILYPAD_MAX_HOSTS_PER_IP`) it
+also gets more connections, twice as many as games and 24, and its allowances for requests and new games grow as well:
 
 | At a time | Address | Network | Everybody |
 | --- | --- | --- | --- |

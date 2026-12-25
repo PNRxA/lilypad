@@ -71,7 +71,7 @@ struct Options {
     /// Games online at a time
     #[arg(long, env = "LILYPAD_MAX_HOSTS", default_value_t = 2000)]
     max_hosts: usize,
-    /// Games online at a time from one address
+    /// Games online at a time from one address. Above 20 its other limits grow with it
     #[arg(long, env = "LILYPAD_MAX_HOSTS_PER_IP", default_value_t = 20)]
     max_hosts_per_ip: usize,
 }
@@ -119,7 +119,7 @@ fn main() -> Result<()> {
     config.udp_bind = options.udp_bind;
     config.public_udp_port = options.public_udp_port;
     config.limits.hosts = options.max_hosts;
-    config.limits.hosts_per_ip = options.max_hosts_per_ip;
+    config.allow_hosts_per_ip(options.max_hosts_per_ip);
     config.budget = Budget { total: options.relay_mbit * 125_000, each: options.relay_mbit_each * 125_000 };
     run(config, &options.public_host, options.spare_pin)
 }

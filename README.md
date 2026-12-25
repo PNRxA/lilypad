@@ -66,7 +66,7 @@ Every 10 minutes the log has a line with how many games and connections there ar
 | `LILYPAD_DATA` | `data` | |
 | `LILYPAD_RELAY_MBIT` | 32 | What the relay takes in, in Mbit/s, for everyone together. As much goes out again: set it below your upload. It also sets how many connections the relay takes: 3906 with 32, half with 16, never more than 4000. Every host and every guest who is online holds one, also if they are connected directly |
 | `LILYPAD_RELAY_MBIT_EACH` | 8 | The same for one connection |
-| `LILYPAD_MAX_HOSTS`, `LILYPAD_MAX_HOSTS_PER_IP` | 2000, 20 | Games online at a time. A network (IPv4 /24, IPv6 /48) may have four times as many as an address |
+| `LILYPAD_MAX_HOSTS`, `LILYPAD_MAX_HOSTS_PER_IP` | 2000, 20 | Games online at a time. A network (IPv4 /24, IPv6 /48) may have four times as many as an address. More than 20 per address raise its limits for requests, new games and connections as well |
 | `LILYPAD_PUBLIC_UDP_PORT` | | If the router forwards another UDP port number |
 | `LILYPAD_SPARE_PIN` | | See [a spare key](#a-spare-key) |
 | `LILYPAD_CERT`, `LILYPAD_KEY` | | PEM files, see below |
