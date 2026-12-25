@@ -35,7 +35,7 @@ pub struct Limits {
     pub all_misses: Rate,
     /// Networks that have missed this recently have to wait while `all_misses` is used up.
     pub calm: Duration,
-    /// Successful joins per address and per network: each gives out a token for the relay.
+    /// Right codes per address and per network: each gives out a token for the relay, unless the version is wrong.
     pub joins: Rate,
     pub network_joins: Rate,
     /// How long an endpoint may (re)connect to the relay without asking again, in whole seconds. Hosts ask all the time.
@@ -353,10 +353,12 @@ impl Directory {
         Ok(())
     }
 
-    /// Guesses are what is limited here, so a miss of any kind costs. While many addresses guess, only those
-    /// whose network has not are heard: right codes keep working for people who have nothing to do with it.
+    /// Guesses are what is limited here, so a code that leads nowhere, or to another game, costs. While many addresses
+    /// guess, only those whose network has not are heard: right codes keep working for people who have nothing to do
+    /// with it.
     ///
-    /// Right codes have an allowance of their own, or one of them would be good for any number of tokens. All
+    /// Right codes have an allowance of their own, or one of them would be good for any number of tokens. That includes
+    /// guests with the wrong version: they have not guessed, and would lock out everybody at their address. All
     /// allowances are looked at before the code is, so the answer tells nothing about it when one is used up.
     pub fn join(&self, j: Join, ip: IpAddr) -> Result<Found, Refusal> {
         // Also keeps requests at the same time from sharing what is left.
@@ -377,13 +379,13 @@ impl Directory {
             Some(h) => Ok((h.id, h.relay_only)),
             None => Err(Refusal::NotFound),
         };
-        if found.is_err() {
+        if matches!(found, Ok(_) | Err(Refusal::Version { .. })) {
+            self.joins.take(ip);
+            self.network_joins.take(network(ip));
+        } else {
             self.misses.take(ip);
             self.all_misses.take(EVERYONE);
             self.network_misses.take(network(ip));
-        } else {
-            self.joins.take(ip);
-            self.network_joins.take(network(ip));
         }
         found.map(|(host, relay_only)| Found { host, relay: self.admit(j.guest), relay_only })
     }
@@ -682,8 +684,8 @@ mod tests {
             let r = Register::new(&host, "a", "1", false, 0, unix_time());
             d.register(if needs_tag { r.needs_tag() } else { r }, ip(1)).ok().unwrap().code
         };
-        let misses = Rate { burst: 2, every: Duration::from_secs(3600) };
-        let d = directory(Limits { misses, ..Default::default() });
+        let joins = Rate { burst: 5, every: Duration::from_secs(3600) };
+        let d = directory(Limits { joins, ..Default::default() });
         let ask = |code, version, knows_tag| d.join(Join { knows_tag, ..join(code, "a", version) }, ip(2));
         let code = register(&d, false);
         assert!(ask(code, "1", false).is_ok() && ask(code, "1", true).is_ok());
@@ -691,7 +693,7 @@ mod tests {
         assert!(ask(code, "1", true).is_ok());
         assert!(matches!(ask(code, "1", false), Err(Refusal::Version { host }) if host == NEWER));
         assert!(matches!(ask(code, "2", false), Err(Refusal::Version { host }) if host == "1"));
-        assert!(matches!(ask(code, "1", true), Err(Refusal::TooMany)), "both were misses");
+        assert!(matches!(ask(code, "1", true), Err(Refusal::TooMany)), "both have cost as much as a join");
         // An older version of the game has taken its place.
         assert_eq!(register(&d, false), code);
         assert!(d.join(join(code, "a", "1"), ip(3)).is_ok());
@@ -823,10 +825,9 @@ mod tests {
         let ask = |code, version, from| d.join(join(code, "a", version), from).err();
         let far = [198, 51, 100, 1].into();
 
-        // What does not succeed does not count.
-        for _ in 0..4 {
+        // Wrong codes do not count.
+        for _ in 0..8 {
             assert!(matches!(ask(nobody, "1", ip(2)), Some(Refusal::NotFound)));
-            assert!(matches!(ask(code, "2", ip(2)), Some(Refusal::Version { .. })));
         }
         assert_eq!((0..9).filter(|_| ask(code, "1", ip(2)).is_none()).count(), 3);
         // From then on every code looks the same, and guessing is over as well.
@@ -841,6 +842,46 @@ mod tests {
         );
         assert!(matches!(ask(nobody, "1", ip(9)), Some(Refusal::TooMany)));
         assert!(ask(code, "1", far).is_none());
+    }
+
+    /// Somebody with an outdated game keeps trying. That is no guessing, and does not get in the way of others there.
+    #[test]
+    fn old_versions_are_no_guesses() {
+        let slow = |burst| Rate { burst, every: Duration::from_secs(3600) };
+        let limits = Limits { misses: slow(2), all_misses: slow(3), joins: slow(30), ..Default::default() };
+        let host = SecretKey::generate();
+        let online = |d: &Directory, relay_only, needs_tag| {
+            let r = Register::new(&host, "a", "1", false, 0, unix_time()).relay_only(&host, relay_only);
+            d.register(if needs_tag { r.needs_tag() } else { r }, ip(1)).ok().unwrap().code
+        };
+        let nobody = Code::from_hash(&[1; 32]);
+        // Another version of the game, and a Lilypad that is too old for a host that hides everyone or needs a tag.
+        for (version, relay_only, needs_tag) in [("2", false, false), ("1", true, false), ("1", false, true)]
+        {
+            let d = directory(limits.clone());
+            let code = online(&d, relay_only, needs_tag);
+            let old = || d.join(join(code, "a", version), ip(2)).err();
+            let good = || Join { obeys_relay_only: true, knows_tag: true, ..join(code, "a", "1") };
+            for _ in 0..20 {
+                assert!(matches!(old(), Some(Refusal::Version { .. })));
+            }
+            assert!(d.join(good(), ip(2)).is_ok());
+            // They do run out, and then every code gets the same answer.
+            assert_eq!((0..20).filter(|_| matches!(old(), Some(Refusal::Version { .. }))).count(), 9);
+            assert!(matches!(old(), Some(Refusal::TooMany)));
+            assert!(matches!(d.join(good(), ip(2)), Err(Refusal::TooMany)));
+            assert!(matches!(d.join(join(nobody, "a", "1"), ip(2)), Err(Refusal::TooMany)));
+        }
+        // Codes that lead nowhere, or to another game, cost as before.
+        for (code, game) in [(None, "a"), (Some(()), "b")] {
+            let d = directory(limits.clone());
+            let right = online(&d, false, false);
+            let miss = || d.join(join(code.map_or(nobody, |()| right), game, "1"), ip(2)).err();
+            for _ in 0..2 {
+                assert!(matches!(miss(), Some(Refusal::NotFound | Refusal::WrongGame)));
+            }
+            assert!(matches!(miss(), Some(Refusal::TooMany)));
+        }
     }
 
     /// However many guess, others can still join.

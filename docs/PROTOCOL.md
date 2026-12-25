@@ -57,7 +57,7 @@ For launchers and monitoring. No library needed:
 * address without: `GET https://HOST:PORT/status`, with the usual certificate check
 
 ```json
-{"service":"lilypad","status":"ok","full":false,"version":"0.2.0"}
+{"service":"lilypad","status":"ok","full":false,"version":"0.2.1"}
 ```
 
 | | |
@@ -171,7 +171,8 @@ Since 0.2.0 that is limited: 30, and then one every 2 seconds per address; 120, 
 still is some 43 000 a day for one address. By using them up at some 100 per second somebody could push out newcomers
 for as long as they last. And they can send data to the host through the relay, within the limits of the relay for each
 connection and in total. If somebody does that, end the session and host again: that is another key, and the tokens lead
-nowhere. With an identity file it takes another file.
+nowhere. With an identity file it takes another file. (Guests who are refused because of the version get no token, but
+[count here, too](#guessing-codes).)
 
 Who knows the key can also guess the code at the host itself, some 250 at a time in one handshake. Each takes traffic:
 with all that the relay lets through by default it takes more than a year on average, and a new code starts it over.
@@ -218,11 +219,11 @@ own copy can show nobody's address but their own.
 
 ### Guessing codes
 
-Wrong codes count. An address has 10, and gets another every 6 seconds. That alone does not stop somebody with many
-addresses, so there is an allowance for everybody together: 2000, and 100 more per second. **When it is used up, nobody
-who has not guessed is turned away.** Instead whole networks count (IPv4 /24, IPv6 /48): one wrong code, and the network
-waits for a minute. Refusing everybody would be tighter, but then a few hundred addresses could keep all players from
-joining, and that is the likelier attack, as it takes much less.
+Wrong codes count: those that lead nowhere, and those of another game. An address has 10, and gets another every 6
+seconds. That alone does not stop somebody with many addresses, so there is an allowance for everybody together: 2000,
+and 100 more per second. **When it is used up, nobody who has not guessed is turned away.** Instead whole networks count
+(IPv4 /24, IPv6 /48): one wrong code, and the network waits for a minute. Refusing everybody would be tighter, but then
+a few hundred addresses could keep all players from joining, and that is the likelier attack, as it takes much less.
 
 What it comes to: there are 2^40 codes, some 10^12. With 100 games online somebody needs 10^10 tries on average to find
 any of them. From 1000 networks at once that is more than 2 years. The server remembers 20 000 networks; if more than that
@@ -230,8 +231,10 @@ guess within a minute, it does refuse everybody, as it can no longer tell them a
 430 tries per second, which would take 9 months. The prize is a place in a stranger's game, who can remove the guest and
 get a new code. More digits would make every code harder to say for little gain.
 
-Right codes have [an allowance of their own](#after-a-new-code). When any allowance is used up, the answer is the same
-for every code, right or wrong.
+Right codes have [an allowance of their own](#after-a-new-code). Since 0.2.1 that also goes for a guest who is refused
+because of the version, as the code was right. Before, somebody with an outdated game who kept trying used up the wrong
+codes of everybody at that address. When any allowance is used up, the answer is the same for every code, right or
+wrong.
 
 ### Other limits
 
@@ -263,6 +266,9 @@ The server keeps no log of addresses or codes. Every 10 minutes it writes down h
 For this hosts say `"needs_tag": true` when they register, and guests `"knows_tag": true` when they ask for a host. The
 first is not covered by the signature, as older servers would refuse it then. Whoever changes it only changes what older
 guests are told.
+
+0.2.1 only changes the server: [the wrong version no longer counts as a wrong code](#guessing-codes). Games need not
+update for it, and those with 0.2.0 and 0.2.1 work together.
 
 What needs a newer version:
 

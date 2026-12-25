@@ -249,11 +249,18 @@ async fn the_server_restarts() {
     let (host, guest) = (game(&server, "a", "1"), game(&server, "a", "1"));
     let hosting = host.host(target, HostOptions::default());
     let code = online(&hosting).await;
-    let (joining, addr) = joined(&guest, code).await;
-    until("a direct route", || {
-        matches!(joining.status(), JoinStatus::Connected { route: Route::Direct, .. })
-    })
-    .await;
+    // The session has to be direct both ways. The guest is a few milliseconds before the host. If the relay goes just
+    // then, the host may have no way to answer until iroh finds another one, which takes a minute. Now and then iroh
+    // leaves the host on the relay for that long even if nothing happens. Another guest gets another chance.
+    let mut tries = 0;
+    let (_joining, addr) = loop {
+        let (joining, addr) = joined(&guest, code).await;
+        if timeout(Duration::from_secs(10), settled(&hosting, &joining)).await.is_ok() {
+            break (joining, addr);
+        }
+        tries += 1;
+        assert!(tries < 3, "never direct both ways");
+    };
     let mut open = TcpStream::connect(addr).await.unwrap();
 
     server.shut_down().await;
@@ -269,7 +276,19 @@ async fn the_server_restarts() {
     let server = start_again(port).await;
     until("the host to be back", || hosting.status() == HostStatus::Online).await;
     assert_eq!(hosting.code(), Some(code));
-    let (_second, addr) = joined(&game(&server, "a", "1"), code).await;
+    // A server that is shutting down may still have confirmed the registration. Then the host believes to be online, and
+    // tells the new server only with its next one, 20 seconds later.
+    let (lily, start) = (game(&server, "a", "1"), Instant::now());
+    let (_second, addr) = loop {
+        let joining = lily.join(&code.to_string(), JoinOptions::default()).unwrap();
+        match timeout(Duration::from_secs(20), joining.connected()).await.expect("in time") {
+            Ok(addr) => break (joining, addr),
+            Err(Error::CodeNotFound) if start.elapsed() < Duration::from_secs(25) => {}
+            Err(e) => panic!("{e:?}"),
+        }
+        // Wrong codes are limited.
+        sleep(Duration::from_secs(3)).await;
+    };
     round_trip(addr, b"new guest").await;
     open.write_all(b"x").await.unwrap();
     assert_eq!(open.read_u8().await.unwrap(), b'x');
