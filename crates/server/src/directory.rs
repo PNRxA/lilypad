@@ -272,6 +272,8 @@ impl Directory {
         let mut hosts = lock(&self.hosts);
         let known = hosts.iter().find(|(_, h)| h.id == r.host && h.game == r.game).map(|(code, _)| *code);
         let moves = known.is_some_and(|code| self.has_room(&hosts, ip, Some(code)));
+        // Where a host was counted that wants another code.
+        let mut before = None;
         if let Some((code, h)) = known.and_then(|code| Some((code, hosts.get_mut(&code)?))) {
             if h.round == r.round {
                 (h.version, h.seen) = (r.version, Instant::now());
@@ -291,11 +293,13 @@ impl Directory {
                 return Err(Refusal::Invalid);
             }
             // The old code is void, whatever becomes of the new one.
-            hosts.remove(&code);
+            before = hosts.remove(&code).map(|h| h.ip);
         }
-        if !self.has_room(&hosts, ip, None) || !self.new_hosts.take(ip) {
+        // As above: it goes on counting at its old address if there is no room at the new one.
+        let counted = if self.has_room(&hosts, ip, None) { Some(ip) } else { before };
+        let Some(counted) = counted.filter(|_| self.new_hosts.take(ip)) else {
             return Err(Refusal::TooMany);
-        }
+        };
         if hosts.len() >= self.limits.hosts {
             return Err(Refusal::Full);
         }
@@ -314,6 +318,7 @@ impl Directory {
             if r.keep {
                 self.keep(code, id, &game);
             }
+            let ip = counted;
             hosts.insert(code, Host { id, game, version, round, relay_only, needs_tag, ip, seen });
             return answer(code);
         }
@@ -714,9 +719,10 @@ mod tests {
     #[test]
     fn moving_hosts_are_counted_where_there_is_room() {
         let d = directory(Limits { hosts_per_ip: 1, ..Default::default() });
-        let register = |host: &SecretKey, from: IpAddr| {
-            d.register(Register::new(host, "a", "1", false, 0, unix_time()), from).map(|r| r.code).ok()
+        let ask = |host: &SecretKey, round, from: IpAddr| {
+            d.register(Register::new(host, "a", "1", false, round, unix_time()), from).map(|r| r.code).ok()
         };
+        let register = |host: &SecretKey, from| ask(host, 0, from);
         let counted = |code| lock(&d.hosts)[&code].ip;
         let far = |n| IpAddr::from([198, 51, 100, n]);
         let (a, b) = (SecretKey::generate(), SecretKey::generate());
@@ -737,6 +743,17 @@ mod tests {
         assert!(register(&SecretKey::generate(), ip(6)).is_none());
         assert_eq!(register(&a, ip(7)), Some(code));
         assert_eq!(counted(code), ip(7));
+
+        // The same when it asks for another code: at a full address, in a full network, and where there is room.
+        let mut before = code;
+        for (round, from, at) in [(1, ip(2), ip(7)), (2, far(9), ip(7)), (3, ip(8), ip(8))] {
+            let new = ask(&a, round, from).expect("still online");
+            assert!(new != before && !lock(&d.hosts).contains_key(&before));
+            assert_eq!(counted(new), at);
+            before = new;
+        }
+        // Only those who have been there before.
+        assert!(ask(&SecretKey::generate(), 1, far(9)).is_none());
     }
 
     #[test]
