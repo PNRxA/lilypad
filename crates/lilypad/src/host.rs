@@ -13,6 +13,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
     future::Future,
+    hash::Hash,
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -42,8 +43,8 @@ const GONE: u32 = 12;
 /// The newcomer waits this long before a guest has to go. If it was this computer that had no connection, the others
 /// are heard again by then. `HELLO_TIME` covers it all.
 const LAST_CHANCE: Duration = Duration::from_secs(5);
-/// Guests' keys remembered.
-const KNOWN: usize = 10_000;
+/// At least so many keys of guests are remembered, and at most twice as many: some 9 MB.
+const KNOWN: usize = 100_000;
 const HELLO_TIME: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_secs(3);
 /// Tokens are good for much longer.
@@ -168,23 +169,28 @@ impl State {
 
 /// Decides who may say hello. Who had the code once can still reach the host with the relay token they got, as often
 /// as they like, but must not take the time or the place of others.
-#[derive(Default)]
-struct Porch {
+struct Porch<K = EndpointId> {
     /// Guests make a new key whenever they join, so nobody honest comes twice with the same one. Getting past
     /// the relay with yet another takes a token from the directory, for a valid code or a game of one's own.
-    known: HashSet<EndpointId>,
+    known: HashSet<K>,
+    /// Those before. Forgotten when there are `KNOWN` new ones, so that all of them never come again at once.
+    known_before: HashSet<K>,
     /// Gone when the guest has said hello or has left.
     waiting: VecDeque<Weak<CancellationToken>>,
 }
 
-impl Porch {
+impl<K: Eq + Hash> Porch<K> {
+    fn new() -> Self {
+        Porch { known: HashSet::new(), known_before: HashSet::new(), waiting: VecDeque::new() }
+    }
+
     /// `None` for those who have had their chance. Otherwise it lasts until the token is cancelled.
-    fn admit(&mut self, key: EndpointId) -> Option<Arc<CancellationToken>> {
-        if self.known.len() >= KNOWN {
-            self.known.clear();
-        }
-        if !self.known.insert(key) {
+    fn admit(&mut self, key: K) -> Option<Arc<CancellationToken>> {
+        if self.known_before.contains(&key) || !self.known.insert(key) {
             return None;
+        }
+        if self.known.len() >= KNOWN {
+            self.known_before = std::mem::take(&mut self.known);
         }
         self.waiting.retain(|w| w.strong_count() > 0);
         if self.waiting.len() >= WAITING
@@ -514,7 +520,7 @@ impl Host {
         let mut next = tokio::time::Instant::now() + HEARTBEAT;
         let mut linked_by = Some(next);
         let host = Arc::new(self);
-        let mut porch = Porch::default();
+        let mut porch = Porch::new();
         // A request to the directory. Guests come and go meanwhile, however long it takes.
         let mut asking: Option<Pin<Box<dyn Future<Output = Answer> + Send + '_>>> = None;
         // What is being asked may be out of date before there is an answer.
@@ -923,7 +929,7 @@ mod tests {
 
     #[test]
     fn the_porch_is_for_newcomers() {
-        let mut porch = Porch::default();
+        let mut porch = Porch::new();
         let key = || SecretKey::generate().public();
         let first = key();
         let silent: Vec<_> = std::iter::once(first)
@@ -940,6 +946,19 @@ mod tests {
         let more: Vec<_> = (1..WAITING).map(|_| porch.admit(key()).unwrap()).collect();
         assert!(!next.is_cancelled() && more.iter().all(|c| !c.is_cancelled()));
         assert!(porch.admit(first).is_none());
+    }
+
+    #[test]
+    fn the_porch_remembers_many() {
+        // Making real keys takes too long.
+        let mut porch = Porch::new();
+        for n in 0..KNOWN * 5 / 2 {
+            assert!(porch.admit(n).is_some(), "{n}");
+            assert!(porch.known.len() + porch.known_before.len() <= 2 * KNOWN);
+            // However full it is, the last ones are known.
+            assert!(porch.admit((n + 1).saturating_sub(KNOWN)).is_none(), "{n}");
+        }
+        assert!(porch.admit(0).is_some(), "a long time ago");
     }
 
     #[tokio::test]
