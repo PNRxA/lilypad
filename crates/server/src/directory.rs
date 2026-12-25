@@ -35,6 +35,9 @@ pub struct Limits {
     pub all_misses: Rate,
     /// Networks that have missed this recently have to wait while `all_misses` is used up.
     pub calm: Duration,
+    /// Successful joins per address and per network: each gives out a token for the relay.
+    pub joins: Rate,
+    pub network_joins: Rate,
 }
 
 impl Default for Limits {
@@ -48,6 +51,8 @@ impl Default for Limits {
             misses: rate(10, 6_000),
             all_misses: rate(2000, 10),
             calm: Duration::from_secs(60),
+            joins: rate(30, 2_000),
+            network_joins: rate(120, 500),
         }
     }
 }
@@ -91,6 +96,8 @@ pub struct Directory {
     misses: Meter,
     all_misses: Meter,
     network_misses: Meter,
+    joins: Meter,
+    network_joins: Meter,
     udp: (u16, EndpointId),
 }
 
@@ -114,6 +121,8 @@ impl Directory {
             misses: Meter::new(limits.misses),
             all_misses: Meter::new(limits.all_misses),
             network_misses: Meter::new(Rate { burst: 1, every: limits.calm }),
+            joins: Meter::new(limits.joins),
+            network_joins: Meter::new(limits.network_joins),
             udp: (udp_port, key.public()),
             limits,
             kept: Mutex::new(Kept { codes, changed: false }),
@@ -266,12 +275,18 @@ impl Directory {
 
     /// Guesses are what is limited here, so a miss of any kind costs. While many addresses guess, only those
     /// whose network has not are heard: right codes keep working for people who have nothing to do with it.
+    ///
+    /// Right codes have an allowance of their own, or one of them would be good for any number of tokens. All
+    /// allowances are looked at before the code is, so the answer tells nothing about it when one is used up.
     pub fn join(&self, j: Join, ip: IpAddr) -> Result<Found, Refusal> {
+        // Also keeps requests at the same time from sharing what is left.
+        let hosts = lock(&self.hosts);
         let calm = || self.all_misses.allows(EVERYONE) || self.network_misses.is_untouched(network(ip));
-        if !self.misses.allows(ip) || !calm() {
+        let may_join = self.joins.allows(ip) && self.network_joins.allows(network(ip));
+        if !self.misses.allows(ip) || !calm() || !may_join {
             return Err(Refusal::TooMany);
         }
-        let found = match lock(&self.hosts).get(&j.code) {
+        let found = match hosts.get(&j.code) {
             Some(h) if h.seen.elapsed() >= FORGET => Err(Refusal::NotFound),
             Some(h) if h.game != j.game => Err(Refusal::WrongGame),
             Some(h) if h.version != j.version => Err(Refusal::Version { host: h.version.clone() }),
@@ -284,6 +299,9 @@ impl Directory {
             self.misses.take(ip);
             self.all_misses.take(EVERYONE);
             self.network_misses.take(network(ip));
+        } else {
+            self.joins.take(ip);
+            self.network_joins.take(network(ip));
         }
         found.map(|(host, relay_only)| Found { host, relay: self.admit(j.guest), relay_only })
     }
@@ -525,9 +543,40 @@ mod tests {
         }
         assert!(matches!(guess(11, 7), Refusal::TooMany));
         assert!(matches!(d.join(join(code, "a", "1"), ip(7)), Err(Refusal::TooMany)), "no oracle either");
-        for _ in 0..50 {
-            assert!(d.join(join(code, "a", "1"), ip(8)).is_ok(), "right codes cost nothing");
+        for _ in 0..30 {
+            assert!(d.join(join(code, "a", "1"), ip(8)).is_ok(), "right codes do not count as guesses");
         }
+    }
+
+    #[test]
+    fn right_codes_are_not_good_for_any_number_of_tokens() {
+        let slow = |burst| Rate { burst, every: Duration::from_secs(3600) };
+        let d = directory(Limits { joins: slow(3), network_joins: slow(5), ..Default::default() });
+        let host = SecretKey::generate();
+        let code =
+            d.register(Register::new(&host, "a", "1", false, 0, unix_time()), ip(1)).ok().unwrap().code;
+        let nobody = Code::from_hash(&[1; 32]);
+        let ask = |code, version, from| d.join(join(code, "a", version), from).err();
+        let far = [198, 51, 100, 1].into();
+
+        // What does not succeed does not count.
+        for _ in 0..4 {
+            assert!(matches!(ask(nobody, "1", ip(2)), Some(Refusal::NotFound)));
+            assert!(matches!(ask(code, "2", ip(2)), Some(Refusal::Version { .. })));
+        }
+        assert_eq!((0..9).filter(|_| ask(code, "1", ip(2)).is_none()).count(), 3);
+        // From then on every code looks the same, and guessing is over as well.
+        for code in [code, nobody] {
+            assert!(matches!(ask(code, "1", ip(2)), Some(Refusal::TooMany)));
+            assert!(matches!(ask(code, "2", ip(2)), Some(Refusal::TooMany)));
+        }
+        assert_eq!(
+            (3..9).filter(|n| ask(code, "1", ip(*n)).is_none()).count(),
+            2,
+            "what the network has left"
+        );
+        assert!(matches!(ask(nobody, "1", ip(9)), Some(Refusal::TooMany)));
+        assert!(ask(code, "1", far).is_none());
     }
 
     /// However many guess, others can still join.
@@ -549,7 +598,7 @@ mod tests {
         }
         assert_eq!(guesses, 20, "then their network as a whole has to wait");
         assert!(d.join(join(code, "a", "1"), ip(8)).is_ok());
-        assert!(d.join(join(code, "a", "1"), ip(8)).is_ok(), "right codes still cost nothing");
+        assert!(d.join(join(code, "a", "1"), ip(8)).is_ok(), "right codes are no guesses");
         assert!(matches!(d.join(join(nobody, "a", "1"), ip(8)), Err(Refusal::NotFound)));
         assert!(matches!(d.join(join(code, "a", "1"), ip(9)), Err(Refusal::TooMany)), "one try per network");
     }
