@@ -1,0 +1,28 @@
+# Raises what is pinned by commit, digest or lock file, in one pull request a month for each kind.
+# Not the toolchain in the workflows: raise it by hand when the image of the Dockerfile gets a newer Rust.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      docker:
+        patterns: ["*"]
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    # Those that are only in Cargo.lock, too.
+    allow:
+      - dependency-type: all
+    groups:
+      cargo:
+        patterns: ["*"]
