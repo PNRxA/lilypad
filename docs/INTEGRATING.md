@@ -17,8 +17,12 @@ Then see [your game](#each-game). Joining by address and LAN play stay as they a
 ## 1. The library
 
 ```toml
-lilypad = { git = "https://github.com/PNRxA/lilypad", tag = "v0.1.6" }
+lilypad = { git = "https://github.com/PNRxA/lilypad", tag = "v0.2.0" }
 ```
+
+* **Coming from 0.1:** update the lilypad server first. Players whose game has a Lilypad before 0.2.0 cannot join hosts
+  with 0.2.0, dedicated servers included, and are told to update. The other way round works
+  ([more](PROTOCOL.md#versions)). In the code only `ServerAddr` is different: `pins`, a list, instead of `pin`.
 
 * It runs on two threads of its own. Every call returns at once, so it can be used from `_process`.
 * **The library with your game stays loaded once `Lilypad::new` has been called**, until the program ends. Lilypad sees to
@@ -45,10 +49,10 @@ lilypad = { git = "https://github.com/PNRxA/lilypad", tag = "v0.1.6" }
 
 ## 2. The server address
 
-One text such as `lily.example.net:5459/bu3auhhf…`, from the owner of the server. It is no secret
-and may be logged and shown (`Debug` and `Display` print all of it): who has it can use the server for games of their
-own, within its limits, and nothing else. Set it in the release workflow, not in the source, so that local builds and
-tests never use the real server. In this order:
+One text such as `lily.example.net:5459/bu3auhhf…`, from the owner of the server. It is no secret and may be logged and
+shown (`Debug` and `Display` print all of it): who has it can use the server for games of their own, within its limits,
+and nothing else. It may have several keys with commas in between: pass on all of it as it is. Set it in the release
+workflow, not in the source, so that local builds and tests never use the real server. In this order:
 
 1. `LILYPAD_SERVER` in the environment at run time,
 2. the player's settings, if you offer that,
@@ -149,9 +153,6 @@ every time somebody joins, so a list keeps out nobody. If your game has lasting 
 * `Error::ServerTooOld`: **the lilypad server has to be 0.1.1 or later for this.** Kicking and closing work with any.
   Then say that the code stays, kick, and offer `set_open(false)`.
 
-Guests with version 0.1.0 of the library are
-told "The host has closed the game or lost their connection" when they are kicked or find the doors closed.
-
 ### Hiding IP addresses
 
 With `relay_only: true` everything goes through the lilypad server, which is slower.
@@ -179,8 +180,9 @@ It takes 0.1.5 on all three sides, and rather does not work than hide less:
 * With an **older lilypad server** a host with `relay_only` does not go online. The status is
   `Retrying(Error::ServerCannotHide)`: "The online server needs an update before it can hide everyone's IP address, so nobody
   can join yet." Hosting without the option works. So update the server before you release a game with this.
-* **Guests with an older Lilypad** are not let in. They get `VersionMismatch` with `newer, please update yours` as the version
-  of the host. A game that shows a text of its own for that should tell players to update.
+* **Guests with an older Lilypad** are not let in, as with any host since 0.2.0. They get `VersionMismatch` with
+  `newer, please update yours` as the version of the host. A game that shows a text of its own for that should tell
+  players to update.
 * A **host with an older Lilypad** hides only itself, as before, and `joining.relay_only()` is `Some(false)`.
 
 Do not promise more than that: the lilypad server sees the addresses of all players in any case. What players tell each
@@ -219,6 +221,9 @@ With a function the server crate does not need Lilypad.
 * `guest_ip` returns an address from 2001:db8::/32, which exists nowhere: another /64 for every guest, the same for all
   connections of one guest. Existing limits per address work with it. It is random, so guests cannot choose or work out
   theirs or anybody's, and it is never loopback, private or link-local.
+* **It is another one each time they join.** So a limit per address does not hold for guesses of your own password or
+  room code: whoever has the Lilypad code joins again and starts anew. Count wrong guesses for the whole guests'
+  listener as well, whoever they come from.
 * **It fails closed.** A connection that nobody knows, because of a bug or because some other program on this computer
   found the port, gets an address that all unknown ones share. It is never loopback.
 * `peers.ip(addr)` is for when one listener has to serve both: it returns `addr.ip()` for connections it does not know.
@@ -229,6 +234,7 @@ With a function the server crate does not need Lilypad.
 * `peers.get(addr)` returns the `Peer`: `id` (stays the same while that guest is connected), `route` and `ping`.
 
 Lilypad has limits itself: 16 connections at once and 5 new ones per second for each guest, and `max_guests`.
+The first two count for a guest's key, not for a person: whoever joins again, or twice, has them anew.
 
 **A guest who joins and never connects to the game server is let go after 5 minutes.** If the game is full and somebody else
 with the right code wants in, one minute without a connection to the game server is enough, also for those who had one
@@ -263,10 +269,10 @@ match lily.join(&typed, JoinOptions::default()) {
 
 | `Error` | When |
 | --- | --- |
-| `BadCode`, `CodeNotFound` | Typed wrong; nobody online with it |
+| `BadCode`, `CodeNotFound` | Typed wrong; nobody online with it, or the host has changed it just now |
 | `WrongGame`, `VersionMismatch { host }` | |
 | `HostFull`, `HostNotOpen` | |
-| `VersionMismatch { host: "newer, please update yours" }` | Only up to 0.1.4: the host [hides everyone's address](#hiding-ip-addresses) |
+| `VersionMismatch { host: "newer, please update yours" }` | Only guests with an older Lilypad see it: before 0.2.0 if the host has 0.2.0, before 0.1.5 if it [hides everyone's address](#hiding-ip-addresses) |
 | `NotUsed` | Ends a connection that the client has not used for minutes |
 | `HostGone`, `Kicked` | Also end a running game. After `Kicked` do not join again by yourself |
 | `TimedOut` | The host is registered but does not answer |
@@ -366,6 +372,8 @@ Why this holds:
 What it does not do: a **new** player has no seat yet that could be protected, and somebody in between can take part in
 the game as that player from the first day. Those who want to be sure compare `host_id` by another way, such as an
 invitation that carries it next to the code. Compare all of it: a key with the same first digits can be found by trying.
+With hosts since 0.2.0 it is no secret: knowing it without the code gives nobody anything. Older hosts tell their
+addresses to whoever knows it, so do not pass on theirs.
 
 And it proves the player to the server, not the server to the player: somebody in between can still pretend to be the
 saved game and show something made up. If that matters, let the saved game have a key pair as well, use its public key as

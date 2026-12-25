@@ -13,8 +13,9 @@
    relay. It repeats this every 20 seconds; after 70 seconds of silence the server forgets the host.
 2. **Join.** The guest posts code, game and version to `/v1/join`. Only if all fit, it gets the host's public key and
    a relay token of its own. The directory does not give any addresses to anybody.
-3. **Connect.** The guest opens a QUIC connection to that key through the relay. TLS 1.3 proves on both sides that
-   the other has the key. The guest says code, game and version once more, and the host checks them itself.
+3. **Connect.** The guest opens a QUIC connection to that key through the relay. TLS 1.3 proves on both sides that the
+   other has the key. In the same handshake the guest proves to know the code, before any addresses are exchanged: [see
+   below](#the-code-in-the-handshake). Then it says code, game and version once more, and the host checks them itself.
 4. **Punch.** Inside that connection both tell each other the addresses they know of themselves: those of all their
    network interfaces, local ones included, and what discovery saw from outside. They try them all. When one works, the game
    moves over without noticing. UPnP and NAT-PMP are asked for a port as well,
@@ -30,7 +31,7 @@ no DNS or DHT discovery, and names are looked up by the operating system only.
 
 | | |
 | --- | --- |
-| TCP | HTTPS: directory (`/v1/…`), relay (`/relay`, a WebSocket), `/ping`. Without TLS only `/status` and `/healthz` |
+| TCP | HTTPS: directory (`/v1/…`), relay (`/relay`, a WebSocket), `/ping`. Without TLS only `/status` and `/healthz`: one answer for each connection, and 10 seconds to ask |
 | UDP | QUIC address discovery, always with the server's own key |
 
 Both parts of iroh insist on TLS, but not on a domain. By default the certificate is self-signed with the server's
@@ -40,11 +41,13 @@ key for UDP from the directory.
 
 ## Address format
 
-`HOST[:PORT][/PIN]`
+`HOST[:PORT][/PIN[,PIN...]]`
 
 * `HOST` is a name, an IPv4 address, or an IPv6 address in brackets. `PORT` is 5459 if missing.
 * `PIN` is the server's public key: 52 characters of lowercase base32. Without it the server needs a certificate for
   `HOST` from a public authority.
+* There can be up to four `PIN`s, all different, since 0.2.0. A server with any of these keys is trusted. Older versions
+  refuse an address with more than one.
 
 ## `/status`
 
@@ -54,20 +57,24 @@ For launchers and monitoring. No library needed:
 * address without: `GET https://HOST:PORT/status`, with the usual certificate check
 
 ```json
-{"service":"lilypad","status":"ok","version":"0.1.6"}
+{"service":"lilypad","status":"ok","full":false,"version":"0.2.0"}
 ```
 
 | | |
 | --- | --- |
 | 200 `ok` | The directory answers, and the relay has let a test connection through within the last half minute |
-| 503 `draining` | Shutting down |
-| 503 `degraded` | The self-check failed, or the server is full |
+| 503 `draining` | Shutting down. Hardly ever seen: usually the connection is refused by then |
+| 503 `degraded` | The self-check failed |
 | 429 | Asked too often |
 
-Online play is available if the answer is 200 with `service` = `lilypad` and `status` = `ok`; ignore fields you do not
-know. Anything else, or nothing within 5 seconds, means that it is not. Ask at most every 30 seconds. It is sent with
-`Cache-Control: no-store`, and says nothing about games or players. Over plain HTTP somebody in between could forge it,
-so show it and nothing more: games check the key themselves. It cannot tell whether UDP arrives from outside.
+`full` is `true` while there is no room for new games or connections; those that are there go on. Servers before 0.2.0
+do not have it, and say `degraded` instead.
+
+Online play is available if the answer is 200 with `service` = `lilypad` and `status` = `ok`, also with `full`: that
+only means that new ones may be turned away. Ignore fields you do not know. Anything else, or nothing within 5 seconds,
+means that it is not. Ask at most every 30 seconds. It is sent with `Cache-Control: no-store`, and says nothing about
+games or players. Over plain HTTP somebody in between could forge it, so show it and nothing more: games check the key
+themselves. It cannot tell whether UDP arrives from outside.
 
 `/healthz` is the same, for containers.
 
@@ -81,16 +88,31 @@ That is 40 bits.
   computer. They would have to register each key, which is limited.
 * **A code belongs to one key at a time.** If two keys have the same code by chance, whoever has it keeps it, and the
   other gets the next one from the same hash. For sessions from inside a game that is while they are online.
-* **Dedicated servers keep theirs while offline.** Hosts with an identity file ask for that, and the server writes it
-  to `codes.txt`. Players of an offline server are told that nobody is there, never sent to somebody else. There are
-  10 000 places. When they are used up, those unused for 60 days make room; without a free place a server still gets
-  its code, but it is not held while it is offline.
+* **Dedicated servers keep theirs while offline.** Hosts with an identity file ask for that, and the server writes it to
+  `codes.txt`. Players of an offline server are told that nobody is there, never sent to somebody else. Since 0.2.0 the
+  file has the game, too, so a server that was online since then keeps its code even if the lilypad server gets another
+  key. Without the file, or if only an older server wrote it, the code changes with the key. The file is readable for
+  its owner only, and damaged lines are left out, with a warning in the log. There are 10 000 places. When they are used
+  up, those unused for 60 days make room; without a free place a server still gets its code, but it is not held while it
+  is offline.
 * **A new code** for a session without an identity file: the host counts up a number that goes into the hash, and into
   the signature of the registration. The server forgets the old code before it looks for the new one. The host does not
   wait for that: it refuses the old code from the moment the game asks for another, also from somebody who still knows
   its key. The number only goes up, so a late request brings no old code back. New codes count as new hosts for the
   limits (20 at once, then one every 10 seconds per address), or one key could be used to try for the codes of others.
 * **After a restart** of the server hosts register again by themselves and have the same codes.
+
+## The code in the handshake
+
+iroh tells the other side its addresses as soon as TLS is done. So whoever may not have them has to fail before. Since
+0.2.0 the name of the protocol (ALPN) sees to that: it is `lilypad/2 ` and 244 hex digits, a hash (BLAKE3) of the host's
+key, whether the host is relay only, and the code. The host offers the one for its code of the moment, and while it has
+none, one that nobody knows. A guest with another one fails in the handshake, and is told `CodeNotFound`, as for any
+wrong code. That also happens if the host has changed its code or `relay_only` just after the directory has answered.
+
+Before 0.2.0 all hosts spoke `lilypad/1`, or `lilypad/1 relay only`. Whoever knew the key of a host and had any token
+for the relay learned its addresses without the code. Guests still offer the old name next to the new one, for older
+hosts. Hosts do not.
 
 ## What it protects against
 
@@ -117,29 +139,34 @@ protects players the game knows already. For new ones the two keys have to be co
 ### After a new code
 
 Somebody who had the code before knows the host's key, and has tokens for the relay that are good for up to 48 hours. A
-new code does not take these away. The host does not let them in, and keeps them from being in the way of others:
+new code does not take these away. But they fail in the handshake, so since 0.2.0 they learn no addresses any more,
+except from a handshake that was under way at that moment. And the host keeps them from being in the way of others:
 
 * Guests make a new key whenever they join. So every key gets one connection per session, and is refused after that. The
-  relay makes sure of the key.
+  relay makes sure of the key. The host remembers at least the last 100 000.
 * A guest has to come through the relay at first; whoever comes directly is ignored.
 * At most 32 may wait who have not said hello. When there are more, the one who has waited longest has to go, not the
   newcomer. Nobody waits longer than 10 seconds.
 
-What remains possible: each token is one more try, and right codes cost nothing, so somebody could have collected
-thousands of them while the code was valid. (Without a code, a token takes registering a game, which is limited to one
-every 10 seconds per address.) By using them up at some 100 per second they could still
-push out newcomers for as long as they last. They can ask the host for its addresses, and they can send data to the host
-through the relay, within the limits of the relay for each connection and in total. If somebody does that, end the session
-and host again: that is another key, and the tokens lead nowhere. With an identity file it takes another file.
+What remains possible: each token is one more try, and every successful join gives one, also to a game of one's own.
+Since 0.2.0 that is limited: 30, and then one every 2 seconds per address; 120, and then 2 per second per network. That
+still is some 43 000 a day for one address. By using them up at some 100 per second somebody could push out newcomers
+for as long as they last. And they can send data to the host through the relay, within the limits of the relay for each
+connection and in total. If somebody does that, end the session and host again: that is another key, and the tokens lead
+nowhere. With an identity file it takes another file.
+
+Who knows the key can also guess the code at the host itself, some 250 at a time in one handshake. Each takes traffic:
+with all that the relay lets through by default it takes more than a year on average, and a new code starts it over.
 
 ### Registrations
 
 A registration is signed, but does not say for which lilypad server it is. A dishonest server could pass on those of its
-hosts to another one, within two minutes. The host would seem to be online there, too: with a code that only
-the dishonest server learns, and that leads to a host that does not answer. The same goes for taking a host
-offline, if it uses both servers with the same key. It gives access to nothing, as everything else takes the host's key,
-and it takes a server that the host has chosen itself. So it stays as it is: servers would have to refuse
-registrations from older games for a change to be of use.
+hosts to another one. They are good for two minutes before and after the time they are signed for, but hosts sign
+whatever time the server claims to have, so it can collect some for any later time. The host would seem to be online
+there, too: with a code that only the dishonest server learns, and that leads to a host that does not answer. The same
+goes for taking a host offline, if it uses both servers with the same key. It gives access to nothing, as everything
+else takes the host's key, and it takes a server that the host has chosen itself. So it stays as it is: servers would
+have to refuse registrations from older games for a change to be of use.
 
 ### What else is not protected
 
@@ -158,12 +185,13 @@ chooses that hides their own. **If the host does, it goes for all guests**, sinc
    every version understands. A wrong version is still reported first.
 3. The answer has `"relay_only": true`, and the guest makes its endpoint accordingly. That comes after the answer: an
    endpoint with addresses would send them as soon as it is connected.
-4. Such a host speaks `lilypad/1 relay only` instead of `lilypad/1` (ALPN). Whoever has not been told, by an answer that is
-   out of date for example, fails in the TLS handshake, before any addresses are sent.
+4. That the host is relay only is part of the [name of the protocol](#the-code-in-the-handshake) (before 0.2.0:
+   `lilypad/1 relay only` instead of `lilypad/1`). Whoever has not been told, by an answer that is out of date for
+   example, fails in the TLS handshake, before any addresses are sent.
 
 The host repeats it with every registration, and the server keeps it only together with the host. So after a restart of the
 server either the host is not there yet, or it is relay only. Requests without the new parts look the way 0.1.0 wrote them,
-apart from `obeys_relay_only`, which older servers ignore.
+apart from `obeys_relay_only`, `knows_tag` and `needs_tag`, which older servers ignore.
 
 What it does not do: **the server sees the addresses of everybody** who talks to it. It is trusted to pass this on truthfully.
 A lie about a genuine host only keeps guests from connecting, but a dishonest server could send them to a host of its own; it
@@ -172,7 +200,7 @@ own copy can show nobody's address but their own.
 
 ### Guessing codes
 
-Only wrong codes count. An address has 10, and gets another every 6 seconds. That alone does not stop somebody with many
+Wrong codes count. An address has 10, and gets another every 6 seconds. That alone does not stop somebody with many
 addresses, so there is an allowance for everybody together: 2000, and 100 more per second. **When it is used up, nobody
 who has not guessed is turned away.** Instead whole networks count (IPv4 /24, IPv6 /48): one wrong code, and the network
 waits for a minute. Refusing everybody would be tighter, but then a few hundred addresses could keep all players from
@@ -184,12 +212,40 @@ guess within a minute, it does refuse everybody, as it can no longer tell them a
 430 tries per second, which would take 9 months. The prize is a place in a stranger's game, who can remove the guest and
 get a new code. More digits would make every code harder to say for little gain.
 
-Limits per address count an IPv6 /64 as one. The server keeps no log of addresses or codes.
+Right codes have [an allowance of their own](#after-a-new-code). When any allowance is used up, the answer is the same
+for every code, right or wrong.
+
+### Other limits
+
+Limits per address count an IPv6 /64 as one. A network (IPv4 /24, IPv6 /48) may have four times as much as an address,
+so that nobody with many addresses gets everything:
+
+| At a time | Address | Network | Everybody |
+| --- | --- | --- | --- |
+| Games online | 20 | 80 | 2000 |
+| Connections, for TCP, relay and UDP each | 64 | 256 | 4000 |
+
+* Behind a reverse proxy all TCP connections come from the proxy, so for those only the total counts.
+* The relay takes as many connections as its budget has 1024 bytes per second for, so 3906 with 32 Mbit/s. Every host
+  and guest who is online holds one, also with a direct connection. What packets and pings take besides their content
+  counts.
+
+The server keeps no log of addresses or codes. Every 10 minutes it writes down how many games and connections there are.
 
 ## Versions
 
-0.1.0 to 0.1.6 work together, in any combination of host, guest and server, except for hosts since 0.1.5 that are relay
-only: those need 0.1.5 everywhere. What needs a newer one:
+| | |
+| --- | --- |
+| Servers | Any version works with any host and guest, except for hosts that are relay only: those need 0.1.5. **Update the server first** |
+| Guests with 0.2.0 | Can join hosts of any version |
+| Guests before 0.2.0 | Cannot join hosts with 0.2.0 or later. A server with 0.2.0 refuses them with the error `version`, and they are told to update. With an older server they only see that the host could not be reached |
+| Hosts and guests before 0.2.0 | Work together as before. Hosts that are relay only need guests with 0.1.5 |
+
+For this hosts say `"needs_tag": true` when they register, and guests `"knows_tag": true` when they ask for a host. The
+first is not covered by the signature, as older servers would refuse it then. Whoever changes it only changes what older
+guests are told.
+
+What needs a newer version:
 
 | | | |
 | --- | --- | --- |
@@ -200,3 +256,6 @@ only: those need 0.1.5 everywhere. What needs a newer one:
 | A full game makes room for somebody who comes back after a crash | 0.1.3 | The host |
 | Guests who never connect to the game are let go | 0.1.4 | The host. Older guests say that the host has closed the game |
 | A relay-only host hides the guests, too | 0.1.5 | Everybody. Older servers and guests are refused, see [above](#relay-only) |
+| Nobody gets the host's addresses without the code | 0.2.0 | The host. Older guests cannot join it |
+| More than one `PIN` in an address | 0.2.0 | Everybody who is given that address |
+| Dedicated servers keep their codes if the server's key changes | 0.2.0 | The server, before that happens |

@@ -2,10 +2,11 @@
 
 Play multiplayer games with friends without port forwarding.
 
-One small server, `lilypad-server`, has a forwarded port. Everybody else needs nothing: a player hosts from inside
-the game, or runs a dedicated server anywhere, and gets a code such as `7K3M-QX9D`. Friends type the code. The two
-computers connect directly if their routers allow it, and through the server if not. Everything between them is
-encrypted end to end; the server cannot read it.
+One small server, `lilypad-server`, has a forwarded port. Everybody else needs nothing: a player hosts from inside the
+game, or runs a dedicated server anywhere, and gets a code such as `7K3M-QX9D`. Friends type the code. The two computers
+connect directly if their routers allow it, and through the server if not. Everything between them is encrypted end to
+end, and an honest server cannot read it ([what a dishonest one could
+do](docs/PROTOCOL.md#the-server-has-to-be-trusted-unless-the-game-checks-the-host)).
 
 It carries plain TCP connections, so games that speak WebSocket (or anything else over TCP) need no change to their
 protocol. Built on [iroh](https://www.iroh.computer), without using any server of theirs or anybody else's.
@@ -35,11 +36,16 @@ they talk to your server. The address is not a secret: who has it can use the se
 > **Back up the data volume** (`/data`, two small files). If it is lost, the server gets a new key, and with it a
 > new address: **every game has to be given the new address, and the codes of all dedicated servers change.**
 >
-> * `server.key` is what matters. With it alone the address and the codes come back. Keep it private: whoever has
->   it can pose as your server.
-> * `codes.txt` remembers which codes belong to dedicated servers that are offline at the moment.
+> * `server.key` is what matters. With it alone the address comes back, and nearly always the codes, too. Keep it
+>   private: whoever has it can pose as your server.
+> * `codes.txt` remembers which codes belong to dedicated servers, also while they are offline. Those that
+>   were online after the server got 0.2.0 then keep their codes even if it gets another key. It is private, too.
 >
 > `docker compose cp lilypad:/data ./lilypad-backup` copies both.
+
+`compose.yaml` limits memory, processes, open files and the size of the log. If yours is from before 0.2.0, copy those
+lines from the new one. Without Docker see to the open files yourself: every connection needs one, and 1024, a common
+limit, is not enough for a busy server. 16384 is (`LimitNOFILE=16384` for systemd).
 
 If you mount a folder of the host instead of a volume, it has to be writable for user 1000 (or set `user:`).
 
@@ -49,28 +55,58 @@ and macOS; it keeps its files in `./data`, or where `--data` says.
 To check it from outside, open `http://YOUR-HOST:5459/status` on a phone without Wi-Fi. That covers TCP. Forwarded
 UDP shows in games connecting directly: if they are always relayed, look at the UDP rule first.
 
+Every 10 minutes the log has a line with how many games and connections there are, without addresses or codes.
+
 | Variable | Default | |
 | --- | --- | --- |
 | `LILYPAD_PORT` | 5459 | TCP and UDP |
+| `LILYPAD_BIND` | all | The address of this computer to listen on |
+| `LILYPAD_UDP_BIND` | the same | Another one for UDP, see below |
 | `LILYPAD_PUBLIC_HOST` | | Only for the address in the log |
 | `LILYPAD_DATA` | `data` | |
-| `LILYPAD_RELAY_MBIT` | 32 | What the relay takes in, in Mbit/s, for everyone together. As much goes out again: set it below your upload |
+| `LILYPAD_RELAY_MBIT` | 32 | What the relay takes in, in Mbit/s, for everyone together. As much goes out again: set it below your upload. It also sets how many connections the relay takes: 3906 with 32, half with 16, never more than 4000. Every host and every guest who is online holds one, also if they are connected directly |
 | `LILYPAD_RELAY_MBIT_EACH` | 8 | The same for one connection |
-| `LILYPAD_MAX_HOSTS`, `LILYPAD_MAX_HOSTS_PER_IP` | 2000, 20 | Games online at a time |
+| `LILYPAD_MAX_HOSTS`, `LILYPAD_MAX_HOSTS_PER_IP` | 2000, 20 | Games online at a time. A network (IPv4 /24, IPv6 /48) may have four times as many as an address |
 | `LILYPAD_PUBLIC_UDP_PORT` | | If the router forwards another UDP port number |
+| `LILYPAD_SPARE_PIN` | | See [a spare key](#a-spare-key) |
 | `LILYPAD_CERT`, `LILYPAD_KEY` | | PEM files, see below |
 | `LILYPAD_BEHIND_PROXY` | false | See below |
 
 ### With a domain and certificate
 
 Not needed, but possible. The address for games is then only `HOST:PORT`, and a lost `server.key` no longer changes
-it (the codes still change).
+it (the codes still change, unless `codes.txt` is there).
 
 * `LILYPAD_CERT` and `LILYPAD_KEY`: the server uses that certificate on TCP. Restart it when the files are renewed.
 * `LILYPAD_BEHIND_PROXY=true`: a reverse proxy does the HTTPS and passes everything on, including WebSocket upgrades
   on `/relay`, and sets `X-Forwarded-For`. The address for games is the proxy's. **UDP does not go through the
-  proxy**: port 5459 UDP still has to be forwarded straight to the server, under the same host name. Do not let
-  anybody reach the TCP port other than through the proxy.
+  proxy**: port 5459 UDP still has to be forwarded straight to the server, under the same host name.
+
+  Do not let anybody reach the TCP port other than through the proxy: the server believes the last address in the last
+  `X-Forwarded-For` line. If the proxy runs on the same computer, `LILYPAD_BIND=127.0.0.1` and
+  `LILYPAD_UDP_BIND=0.0.0.0` (or `::`) see to that. Not in a container with published ports, which could not be reached
+  then: there publish the TCP port as `127.0.0.1:5459:5459/tcp` instead.
+
+### A spare key
+
+Optional. An address can have up to four keys, with commas in between, and games trust a server with any of them. So the
+key can be changed later without giving every game a new address on the same day. **Games with a Lilypad before 0.2.0
+refuse an address with more than one key.**
+
+1. `lilypad-server new-key next.key` makes a key and prints its public half, the pin. Keep the file somewhere else than
+   the server.
+2. With `LILYPAD_SPARE_PIN` (or `--spare-pin`) set to that pin, `lilypad-server address` prints the address with both.
+   Give that to the games.
+3. When it is needed, put the file in place of `server.key` in the data folder, where user 1000 has to be able to read
+   it, and restart. Leave `codes.txt` there, so that dedicated servers keep their codes.
+
+Relayed games end then. Hosts that are online can be joined again after an hour at most, or as soon as they host anew.
+If the old key was stolen, games trust it until they get an address without it.
+
+### Updating from 0.1
+
+**Update the server first**, then the games. Old and new servers work with old and new games. But guests with 0.1 cannot
+join hosts with 0.2.0: they are told to update ([more](docs/PROTOCOL.md#versions)). New guests can join old hosts.
 
 ## The command line tool
 
