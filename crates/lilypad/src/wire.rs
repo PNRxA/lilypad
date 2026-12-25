@@ -27,34 +27,46 @@ pub fn alpn(relay_only: bool) -> &'static [u8] {
     if relay_only { ALPN_RELAY_ONLY } else { ALPN }
 }
 
+/// Most pins in an address.
+const PINS: usize = 4;
+
+/// A pin as text: the key in base32.
+pub fn parse_pin(s: &str) -> Result<[u8; 32], Error> {
+    let key = BASE32_NOPAD.decode(s.to_ascii_uppercase().as_bytes()).ok();
+    key.and_then(|k| k.try_into().ok()).ok_or(Error::BadServerAddress)
+}
+
+pub fn show_pin(pin: &[u8; 32]) -> String {
+    BASE32_NOPAD.encode(pin).to_ascii_lowercase()
+}
+
 /// Address of a lilypad server: `host[:port][/pin]`.
 ///
-/// The pin is the server's public key. Without one the server must have a certificate that browsers accept.
+/// The pin is the server's public key. Without one the server must have a certificate that browsers accept. There can
+/// be up to four with commas in between, and a server with any of these keys is trusted: `host/pin,pin`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerAddr {
     /// A name, an IPv4 address or an IPv6 address in brackets.
     pub host: String,
     pub port: u16,
-    pub pin: Option<[u8; 32]>,
+    pub pins: Vec<[u8; 32]>,
 }
 
 impl FromStr for ServerAddr {
     type Err = Error;
     fn from_str(s: &str) -> Result<Self, Error> {
-        let (place, pin) = match s.trim().split_once('/') {
-            Some((place, pin)) => (place, Some(pin)),
+        let (place, text) = match s.trim().split_once('/') {
+            Some((place, pins)) => (place, Some(pins)),
             None => (s.trim(), None),
         };
-        let pin = match pin {
-            None => None,
-            Some(p) => Some(
-                BASE32_NOPAD
-                    .decode(p.to_ascii_uppercase().as_bytes())
-                    .ok()
-                    .and_then(|b| b.try_into().ok())
-                    .ok_or(Error::BadServerAddress)?,
-            ),
-        };
+        let mut pins = Vec::new();
+        for pin in text.into_iter().flat_map(|t| t.split(',')) {
+            let pin = parse_pin(pin)?;
+            if pins.len() == PINS || pins.contains(&pin) {
+                return Err(Error::BadServerAddress);
+            }
+            pins.push(pin);
+        }
         let (host, port) = match place.rsplit_once(':') {
             Some((host, port)) if !port.ends_with(']') => {
                 (host, port.parse().ok().filter(|p| *p != 0).ok_or(Error::BadServerAddress)?)
@@ -72,14 +84,15 @@ impl FromStr for ServerAddr {
         if !fits {
             return Err(Error::BadServerAddress);
         }
-        Ok(ServerAddr { host: host.to_ascii_lowercase(), port, pin })
+        Ok(ServerAddr { host: host.to_ascii_lowercase(), port, pins })
     }
 }
 
 impl fmt::Display for ServerAddr {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}:{}", self.host, self.port)?;
-        self.pin.map_or(Ok(()), |pin| write!(f, "/{}", BASE32_NOPAD.encode(&pin).to_ascii_lowercase()))
+        let pins: Vec<_> = self.pins.iter().map(show_pin).collect();
+        if pins.is_empty() { Ok(()) } else { write!(f, "/{}", pins.join(",")) }
     }
 }
 
@@ -343,16 +356,38 @@ mod tests {
     #[test]
     fn addresses() {
         let pin = [7; 32];
-        let full = ServerAddr { host: "lily.example.net".into(), port: 1234, pin: Some(pin) };
+        let full = ServerAddr { host: "lily.example.net".into(), port: 1234, pins: vec![pin] };
         assert_eq!(full.to_string().parse::<ServerAddr>().unwrap(), full);
         assert_eq!(full.to_string().split_once('/').unwrap().1.len(), 52);
         let short: ServerAddr = " Lily.example.net ".parse().unwrap();
-        assert_eq!((short.host.as_str(), short.port, short.pin), ("lily.example.net", DEFAULT_PORT, None));
+        assert_eq!((short.host.as_str(), short.port), ("lily.example.net", DEFAULT_PORT));
+        assert!(short.pins.is_empty());
         let v6: ServerAddr = "[2001:db8::1]".parse().unwrap();
         assert_eq!((v6.host.as_str(), v6.port), ("[2001:db8::1]", DEFAULT_PORT));
         assert_eq!("[::1]:9".parse::<ServerAddr>().unwrap().port, 9);
         for bad in ["", "a:b", "a:0", "a/short", "2001:db8::1", "[x]", "a b", "http://a", "a:1/"] {
             assert!(bad.parse::<ServerAddr>().is_err(), "{bad}");
+        }
+
+        let pins = |keys: &[u8]| keys.iter().map(|k| show_pin(&[*k; 32])).collect::<Vec<_>>().join(",");
+        for keys in [&[1][..], &[2, 1], &[1, 2, 3, 4]] {
+            let text = format!("a:1/{}", pins(keys));
+            let addr: ServerAddr = text.parse().unwrap();
+            assert_eq!(addr.pins, keys.iter().map(|k| [*k; 32]).collect::<Vec<_>>());
+            assert_eq!(addr.to_string(), text);
+            assert_eq!(text.to_uppercase().parse::<ServerAddr>().unwrap(), addr);
+        }
+        let one = pins(&[1]);
+        for bad in [
+            pins(&[1, 2, 3, 4, 5]),
+            pins(&[1, 2, 1]),
+            format!("{one},{}", one.to_uppercase()),
+            format!("{one},"),
+            format!(",{one}"),
+            format!("{one},short"),
+            format!("{one}/{}", pins(&[2])),
+        ] {
+            assert!(format!("a/{bad}").parse::<ServerAddr>().is_err(), "{bad}");
         }
     }
 

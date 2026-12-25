@@ -816,6 +816,14 @@ pub fn identity(path: &Path) -> io::Result<SecretKey> {
     if let Some(key) = read_key(path)? {
         return Ok(key);
     }
+    match new_identity(path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read_key(path)?.ok_or(e),
+        new => new,
+    }
+}
+
+/// A new key in a new file. Fails with `AlreadyExists` if there is one.
+pub fn new_identity(path: &Path) -> io::Result<SecretKey> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let key = SecretKey::generate();
@@ -830,15 +838,10 @@ pub fn identity(path: &Path) -> io::Result<SecretKey> {
         })
     });
     let _ = fs::remove_file(&draft);
-    match written {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read_key(path)?.ok_or(e),
-        Err(e) => Err(e),
-        Ok(()) => {
-            #[cfg(unix)]
-            let _ = fs::File::open(dir).and_then(|d| d.sync_all());
-            Ok(key)
-        }
-    }
+    written?;
+    #[cfg(unix)]
+    let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+    Ok(key)
 }
 
 fn read_key(path: &Path) -> io::Result<Option<SecretKey>> {
@@ -963,7 +966,7 @@ mod tests {
 
     #[tokio::test]
     async fn new_codes_are_refused_at_once() {
-        let server = crate::ServerAddr { host: "127.0.0.1".into(), port: 1, pin: Some([1; 32]) };
+        let server = crate::ServerAddr { host: "127.0.0.1".into(), port: 1, pins: vec![[1; 32]] };
         let config = crate::Config { server, game: "a".into(), version: "1".into() };
         let lily = crate::Lilypad::new(config).unwrap();
         let target = (Ipv4Addr::LOCALHOST, 1).into();
@@ -992,6 +995,7 @@ mod tests {
         });
         assert!(keys.iter().all(|k| *k == keys[0]));
         assert_eq!(identity(&path).unwrap().to_bytes(), keys[0]);
+        assert_eq!(new_identity(&path).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read_dir(dir.join("deep")).unwrap().count(), 1, "no drafts left");
         #[cfg(unix)]
         {

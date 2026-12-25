@@ -38,9 +38,9 @@ mod tunnel;
 pub mod wire;
 
 pub use error::Error;
-#[doc(hidden)]
-pub use host::identity;
 pub use host::{HostOptions, HostStatus, Hosting};
+#[doc(hidden)]
+pub use host::{identity, new_identity};
 pub use join::{JoinOptions, JoinStatus, Joining};
 pub use peers::{HostId, Peer, PeerId, PeerTable, Route};
 pub use wire::{Code, ServerAddr};

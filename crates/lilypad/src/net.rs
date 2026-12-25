@@ -90,8 +90,8 @@ fn provider() -> Arc<CryptoProvider> {
 }
 
 fn trust(addr: &ServerAddr, also: Option<[u8; 32]>) -> CaTlsConfig {
-    let keys: Vec<_> = addr.pin.into_iter().chain(also).collect();
-    let web = addr.pin.is_none();
+    let keys: Vec<_> = addr.pins.iter().copied().chain(also).collect();
+    let web = addr.pins.is_empty();
     CaTlsConfig::custom_server_cert_verifier(Arc::new(move |provider: Arc<CryptoProvider>| {
         let algorithms = provider.signature_verification_algorithms;
         let web = web.then(|| CaTlsConfig::embedded().server_cert_verifier(provider)).transpose()?;

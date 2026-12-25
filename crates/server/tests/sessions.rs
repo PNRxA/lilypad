@@ -195,12 +195,12 @@ async fn wrong_everything() {
 
     // Another server on the same address, and none.
     let mut other = server.address("127.0.0.1");
-    other.pin = Some([1; 32]);
+    other.pins = vec![[1; 32]];
     let lily = |server| Lilypad::new(Config { server, game: "a".into(), version: "1".into() }).unwrap();
     assert_eq!(refused(&lily(other.clone()), code).await, Error::ServerNotTrusted);
     let hosting = lily(other.clone()).host(target, HostOptions::default());
     assert_eq!(hosting.online().await, Err(Error::ServerNotTrusted));
-    other.pin = None;
+    other.pins.clear();
     assert_eq!(refused(&lily(other.clone()), code).await, Error::ServerNotTrusted, "no known authority");
     other.port = TcpListener::bind((LOCAL, 0)).await.unwrap().local_addr().unwrap().port();
     assert_eq!(refused(&lily(other.clone()), code).await, Error::ServerUnreachable);
@@ -531,6 +531,28 @@ async fn stranger(server: &Server, code: Code, transport: QuicTransportConfig) -
     let (endpoint, host) = raw_guest(server, code, transport).await;
     let connection = timeout(Duration::from_secs(20), endpoint.connect(host, ALPN)).await.unwrap().unwrap();
     (endpoint, connection)
+}
+
+
+/// Only the server with one of the keys, wherever that is in the list.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_pins() {
+    let server = serve(|_| {}).await;
+    let (target, _) = echo().await;
+    let one = server.address("127.0.0.1");
+    let spare = *SecretKey::generate().public().as_bytes();
+    let with = |pins: Vec<[u8; 32]>| {
+        // The way it gets into games.
+        let server = lilypad::ServerAddr { pins, ..one.clone() }.to_string().parse().unwrap();
+        Lilypad::new(Config { server, game: "a".into(), version: "1".into() }).unwrap()
+    };
+    let (home, away) = (with(vec![spare, one.pins[0]]), with(vec![one.pins[0], spare]));
+    let hosting = home.host(target, HostOptions::default());
+    let code = online(&hosting).await;
+    round_trip(joined(&away, code).await.1, b"either").await;
+    round_trip(joined(&game(&server, "a", "1"), code).await.1, b"just one").await;
+    assert_eq!(refused(&with(vec![spare]), code).await, Error::ServerNotTrusted);
+    assert_eq!(refused(&with(vec![spare, [1; 32]]), code).await, Error::ServerNotTrusted);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1180,7 +1202,7 @@ async fn behind_a_proxy() {
         c.limits.requests = requests;
     })
     .await;
-    assert_eq!(server.address("lily.example.net").pin, None);
+    assert!(server.address("lily.example.net").pins.is_empty());
     let ask = |via: &str| {
         http(server.local_addr(), format!("GET /status HTTP/1.0\r\nX-Forwarded-For: {via}\r\n\r\n"))
     };
