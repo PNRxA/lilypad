@@ -162,7 +162,7 @@ impl Directory {
             if !std::mem::take(&mut kept.changed) {
                 return Ok(());
             }
-            // Servers before 0.1.7 read the first three and ignore the rest of the line.
+            // Servers before 0.2.0 read the first three and ignore the rest of the line.
             let line = |(code, h): (&Code, &Holder)| match &h.game {
                 Some(game) => format!("{code} {} {} {game}\n", h.id, h.day),
                 None => format!("{code} {} {}\n", h.id, h.day),

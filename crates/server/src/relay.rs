@@ -36,9 +36,10 @@ pub struct Budget {
     pub each: u32,
 }
 
-/// What every connection may always send: never so little that the relay refuses it, nor that a game cannot say
-/// anything.
-const FLOOR: u32 = 4096;
+/// What every connection may always send, in bytes per second. Those of players who are connected directly stay
+/// open, too, and hardly send anything, so there has to be room for many. It only gets this low if nearly all of
+/// them send as much as they can; then iroh may take a slow one for dead, as a read of 8 KiB has to wait 8 seconds.
+const FLOOR: u32 = 1024;
 /// What comes in with each packet, besides what iroh counts: type, receiver, ECN and size of segments (1 + 32 + 1 +
 /// 2), the header of a WebSocket frame from a client (2, 2 for the length, 4 for the mask), and a TLS record (5 for
 /// the header, 1 for the type, 16 for the tag).
@@ -230,7 +231,7 @@ mod tests {
     fn the_limit_follows_the_traffic_but_not_every_bit_of_it() {
         let (total, each) = (4_000_000, 1_000_000);
         let budget = Budget { total, each };
-        assert_eq!(budget.connections(), 976);
+        assert_eq!(budget.connections(), 3906);
         // Eight at full speed send twice as much as there may be.
         let next = budget.adjust(each, 8_000_000, 8);
         assert_eq!(next, each / 2);
@@ -243,10 +244,44 @@ mod tests {
         assert_eq!(budget.adjust(next, 0, 8), next * 5 / 4);
         assert_eq!(budget.adjust(each - 1, 0, 8), each);
         // Down to the floor, and there it stays.
-        assert_eq!(budget.adjust(FLOOR + 1, 9_000_000, 1000), FLOOR);
-        assert_eq!(budget.adjust(FLOOR, 9_000_000, 1000), FLOOR);
+        assert_eq!(budget.adjust(FLOOR + 1, 9_000_000, 3906), FLOOR);
+        assert_eq!(budget.adjust(FLOOR, 9_000_000, 3906), FLOOR);
         // Whatever somebody configures.
         let small = Budget { total: 100, each: 1 };
         assert_eq!((small.connections(), small.adjust(FLOOR, 1 << 40, 7)), (1, FLOOR));
+    }
+
+    /// The limit after a minute, and what comes in then, if `heavy` send all they may and the rest `others` bytes.
+    fn settled(heavy: u64, others: u64, connections: usize) -> (u32, u64) {
+        let budget = Budget { total: 4_000_000, each: 1_000_000 };
+        let bytes = |now: u32| heavy * now as u64 + others;
+        let now = (0..60).fold(budget.each, |now, _| budget.adjust(now, bytes(now), connections));
+        assert_eq!(budget.adjust(now, bytes(now), connections), now, "at rest");
+        (now, bytes(now))
+    }
+
+    #[test]
+    fn quiet_connections_do_not_cost_the_others_anything() {
+        // Every quiet one sends a ping every 15 seconds.
+        let quiet = 3_900 * PING / 15;
+        assert_eq!(settled(3, quiet, 3_903).0, 1_000_000, "they fit");
+        // An equal share would be 1024.
+        let (now, bytes) = settled(6, quiet, 3_906);
+        assert!(now > 600_000 && bytes < 4_400_000, "{now} {bytes}");
+        // The same if the others play as well, at 1.5 KB/s each.
+        let (now, bytes) = settled(10, 2_000 * 1_500, 3_906);
+        assert!(now > 90_000 && bytes < 4_500_000, "{now} {bytes}");
+        // Only if all of them send what they can it comes to an equal share.
+        let (now, bytes) = settled(3_906, 0, 3_906);
+        assert!(now < 1_200 && bytes < 4_500_000, "{now} {bytes}");
+    }
+
+    /// iroh refuses limits that are too low, and the handshake has to get through as well.
+    #[tokio::test]
+    async fn the_lowest_limit_is_enough_to_get_in() {
+        let directory = Directory::new(&SecretKey::generate(), Limits::default(), 1, None).unwrap();
+        let relay = Relay::new(Arc::new(directory), Slots::new(1, 1), Budget { total: 1, each: 1 }).unwrap();
+        assert_eq!(relay.limit(), FLOOR);
+        relay.check().await.unwrap();
     }
 }
