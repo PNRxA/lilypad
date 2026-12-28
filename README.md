@@ -170,12 +170,15 @@ A release:
 
 1. Set `version` in `Cargo.toml`, run `cargo check` to have it in `Cargo.lock` too, and push.
 2. On GitHub, open *Actions*, *Release*, *Run workflow*, and tick *publish*. Or run
-   `gh workflow run release.yml -f publish=true`.
+   `gh workflow run release.yml -f publish=true`. *notes* is optional: Markdown that comes above GitHub's list of
+   changes. The form has a single line for it; for more, give a file:
+   `gh workflow run release.yml -f publish=true -F notes=@notes.md`. The text can also be edited on the release
+   afterwards.
 
 The workflow builds and tests everything. Once Linux and Windows have succeeded, it pushes
 `ghcr.io/pnrxa/lilypad-server` and makes the tag and the release `vX.Y.Z`, with the programs and `SHA256SUMS`. The
 programs for macOS are added when they are ready, which can take hours, as GitHub has few Macs. Without *publish* it is
-a trial, and nothing is published.
+a trial: nothing is published, and *notes* is ignored.
 
 Publishing a release on GitHub by hand, with the tag `vX.Y.Z`, still works: the workflow then attaches the programs to
 it and pushes the image. Prereleases can only be made that way.

@@ -19,6 +19,10 @@ on:
         description: Publish this version as a release, if everything succeeds
         type: boolean
         default: false
+      notes:
+        description: Text for the release (Markdown), above the list of changes that GitHub makes
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -253,11 +257,13 @@ jobs:
       # Last, so that a failure before it can be repeated.
       - name: Make the release
         if: github.event_name == 'workflow_dispatch'
+        env:
+          NOTES: ${{ inputs.notes }} # not in the script itself, which would run what is in it
         run: |
           (cd dist && sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS")
           # A draft until all files are uploaded, so nobody sees a release without them.
-          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes --latest="$LATEST" \
-            "$RUNNER_TEMP/SHA256SUMS" dist/*
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --notes="$NOTES" --generate-notes \
+            --latest="$LATEST" "$RUNNER_TEMP/SHA256SUMS" dist/*
 
   publish-mac:
     needs: [plan, publish, mac]
