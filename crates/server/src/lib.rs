@@ -35,7 +35,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, PoisonError, RwLock,
         atomic::{AtomicU8, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -119,6 +119,9 @@ struct Shared {
     udp: Slots,
     /// 0 is fine.
     state: AtomicU8,
+    /// From then on nobody is told that they are registered. Read for as long as a registration takes, so that none is
+    /// halfway through when this changes.
+    closing: RwLock<bool>,
 }
 
 pub struct Server {
@@ -204,6 +207,7 @@ impl Server {
             },
             udp,
             state: AtomicU8::new(0),
+            closing: RwLock::new(false),
         });
         let (stop, tasks) = (CancellationToken::new(), TaskTracker::new());
         let run = shared.clone().accept(listener, stop.clone(), tasks.clone());
@@ -230,6 +234,10 @@ impl Server {
     /// Direct sessions go on without us; relayed ones end unless we are back within some 10 seconds.
     pub async fn shut_down(self) {
         self.shared.state.store(DRAINING, Relaxed);
+        // Hosts ask again as soon as the relay is gone, and a connection that is open may still get one more answer. A
+        // host that is confirmed then believes to be online, and the next server hears of it only with its next
+        // heartbeat. Its code would also miss the file. So this comes first.
+        *self.shared.closing.write().unwrap_or_else(PoisonError::into_inner) = true;
         self.stop.cancel();
         self.shared.save();
         self.shared.relay.service.shutdown().await;
@@ -264,16 +272,20 @@ fn refuse(why: Refusal) -> Response<BytesBody> {
     answer(status, &why)
 }
 
-async fn handle<T: DeserializeOwned, A: Serialize>(
-    request: Request<Incoming>,
-    f: impl FnOnce(T) -> Result<A, Refusal>,
-) -> Response<BytesBody> {
-    let body = timeout(PATIENCE, Limited::new(request.into_body(), MAX_BODY).collect()).await;
-    let parsed = body.ok().and_then(|b| b.ok()).and_then(|b| serde_json::from_slice(&b.to_bytes()).ok());
-    match parsed.ok_or(Refusal::Invalid).and_then(f) {
+fn tell(result: Result<impl Serialize, Refusal>) -> Response<BytesBody> {
+    match result {
         Ok(a) => answer(StatusCode::OK, &a),
         Err(e) => refuse(e),
     }
+}
+
+async fn handle<T: DeserializeOwned>(
+    request: Request<Incoming>,
+    f: impl FnOnce(T) -> Response<BytesBody>,
+) -> Response<BytesBody> {
+    let body = timeout(PATIENCE, Limited::new(request.into_body(), MAX_BODY).collect()).await;
+    let parsed = body.ok().and_then(|b| b.ok()).and_then(|b| serde_json::from_slice(&b.to_bytes()).ok());
+    parsed.map_or_else(|| refuse(Refusal::Invalid), f)
 }
 
 impl Shared {
@@ -343,6 +355,18 @@ impl Shared {
         if let Err(e) = self.directory.save() {
             tracing::warn!("cannot write down codes: {e}");
         }
+    }
+
+    /// Closing and joining go on to the end. A host that closes is not on the list of the next server either, and those
+    /// who are on ours will most likely be on that one soon, where the guest's token is good as well.
+    fn register(&self, r: Register, from: IpAddr) -> Response<BytesBody> {
+        let closing = self.closing.read().unwrap_or_else(PoisonError::into_inner);
+        if *closing {
+            // Not a `Refusal`: hosts of all versions take what they do not know for a server that is not there, keep
+            // their code and try again in 3 seconds. `Full` could make them wait longer, `Invalid` ends new ones.
+            return answer(StatusCode::SERVICE_UNAVAILABLE, &serde_json::json!({ "error": "draining" }));
+        }
+        tell(self.directory.register(r, from))
     }
 
     /// The relay counts its connections itself; they leave here when it has let them in.
@@ -415,9 +439,9 @@ impl Shared {
                 )
             }
             _ if !open => refuse(Refusal::Invalid),
-            (&Method::POST, REGISTER) => handle(request, |r| self.directory.register(r, from)).await,
-            (&Method::POST, CLOSE) => handle(request, |c| self.directory.close(c)).await,
-            (&Method::POST, JOIN) => handle(request, |j| self.directory.join(j, from)).await,
+            (&Method::POST, REGISTER) => handle(request, |r| self.register(r, from)).await,
+            (&Method::POST, CLOSE) => handle(request, |c| tell(self.directory.close(c))).await,
+            (&Method::POST, JOIN) => handle(request, |j| tell(self.directory.join(j, from))).await,
             // iroh measures the distance with it, and finds the relay that way where UDP is blocked.
             (&Method::GET, "/ping") => answer(StatusCode::OK, &()),
             (&Method::GET, "/relay") => {

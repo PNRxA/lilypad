@@ -276,22 +276,45 @@ async fn the_server_restarts() {
     let server = start_again(port).await;
     until("the host to be back", || hosting.status() == HostStatus::Online).await;
     assert_eq!(hosting.code(), Some(code));
-    // A server that is shutting down may still have confirmed the registration. Then the host believes to be online, and
-    // tells the new server only with its next one, 20 seconds later.
-    let (lily, start) = (game(&server, "a", "1"), Instant::now());
-    let (_second, addr) = loop {
-        let joining = lily.join(&code.to_string(), JoinOptions::default()).unwrap();
-        match timeout(Duration::from_secs(20), joining.connected()).await.expect("in time") {
-            Ok(addr) => break (joining, addr),
-            Err(Error::CodeNotFound) if start.elapsed() < Duration::from_secs(25) => {}
-            Err(e) => panic!("{e:?}"),
-        }
-        // Wrong codes are limited.
-        sleep(Duration::from_secs(3)).await;
-    };
+    let (_second, addr) = joined(&game(&server, "a", "1"), code).await;
     round_trip(addr, b"new guest").await;
     open.write_all(b"x").await.unwrap();
     assert_eq!(open.read_u8().await.unwrap(), b'x');
+}
+
+/// A host that is told so would believe to be online, and the next server would hear of it only 20 seconds later.
+///
+/// Needs a runtime with one thread: it lets this test go on between the arrival of the request and the answer.
+#[tokio::test]
+async fn nobody_is_registered_with_a_server_that_shuts_down() {
+    let codes = std::env::temp_dir().join(format!("lilypad-closing-codes-{}", std::process::id()));
+    let server = serve(|c| c.codes = Some(codes.clone())).await;
+    let mut kept_alive = tls(&server).await;
+    let register = || {
+        let body = Register::new(&SecretKey::generate(), "a", "1", true, 0, unix_time());
+        let body = serde_json::to_string(&body).unwrap();
+        format!("POST {REGISTER} HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+    };
+    let mut buffer = [0; 4096];
+    kept_alive.write_all(register().as_bytes()).await.unwrap();
+    let n = kept_alive.read(&mut buffer).await.unwrap();
+    assert!(buffer[..n].starts_with(b"HTTP/1.1 200"));
+
+    kept_alive.write_all(register().as_bytes()).await.unwrap();
+    // It is there, but the server has not looked yet.
+    std::thread::sleep(Duration::from_millis(50));
+    tokio::task::yield_now().await;
+    server.shut_down().await;
+    // No answer is as good. But on Linux the connection is known to live long enough for one, or this would test nothing.
+    let n = kept_alive.read(&mut buffer).await.unwrap_or(0);
+    let answer = std::str::from_utf8(&buffer[..n]).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 503") || (n == 0 && !cfg!(target_os = "linux")), "{answer:?}");
+    // What 0.1 and 0.2 know is more than a reason to try again soon.
+    let body = answer.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    assert!(serde_json::from_str::<Refusal>(body).is_err(), "{body}");
+    let kept = std::fs::read_to_string(&codes).unwrap();
+    assert_eq!(kept.lines().count(), 1, "only the one that was confirmed");
+    std::fs::remove_file(codes).unwrap();
 }
 
 /// For good: at first the two sides may choose different ways, and give up one that the other has just taken.
@@ -664,12 +687,16 @@ fn trusting() -> CaTlsConfig {
     CaTlsConfig::custom_server_cert_verifier(Arc::new(|_| Ok(Arc::new(Anyone))))
 }
 
-async fn post(server: &Server, path: &str, body: &impl serde::Serialize) -> String {
-    let body = serde_json::to_string(body).unwrap();
+async fn tls(server: &Server) -> tokio_rustls::client::TlsStream<TcpStream> {
     let tls = trusting().client_config(iroh_relay::tls::default_provider()).unwrap();
     let tcp = TcpStream::connect(server.local_addr()).await.unwrap();
     let name = "lilypad.invalid".try_into().unwrap();
-    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(name, tcp).await.unwrap();
+    tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(name, tcp).await.unwrap()
+}
+
+async fn post(server: &Server, path: &str, body: &impl serde::Serialize) -> String {
+    let body = serde_json::to_string(body).unwrap();
+    let mut tls = tls(server).await;
     let request = format!("POST {path} HTTP/1.0\r\nContent-Length: {}\r\n\r\n{body}", body.len());
     tls.write_all(request.as_bytes()).await.unwrap();
     let mut answer = String::new();

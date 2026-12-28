@@ -57,7 +57,7 @@ For launchers and monitoring. No library needed:
 * address without: `GET https://HOST:PORT/status`, with the usual certificate check
 
 ```json
-{"service":"lilypad","status":"ok","full":false,"version":"0.2.1"}
+{"service":"lilypad","status":"ok","full":false,"version":"0.2.2"}
 ```
 
 | | |
@@ -101,7 +101,11 @@ That is 40 bits.
   wait for that: it refuses the old code from the moment the game asks for another, also from somebody who still knows
   its key. The number only goes up, so a late request brings no old code back. New codes count as new hosts for the
   limits (20 at once, then one every 10 seconds per address), or one key could be used to try for the codes of others.
-* **After a restart** of the server hosts register again by themselves and have the same codes.
+* **After a restart** of the server hosts register again by themselves and have the same codes. They try every 3 seconds.
+  Since 0.2.2 a server that is shutting down registers nobody any more: it answers 503 with the error `draining`, which
+  hosts of all versions take for a server that is not there. Before, it now and then still confirmed a host. That one
+  believed to be online, and until its next registration, up to 20 seconds later, guests were told that its code does
+  not exist.
 
 ## The code in the handshake
 
@@ -269,6 +273,9 @@ guests are told.
 
 0.2.1 only changes the server: [the wrong version no longer counts as a wrong code](#guessing-codes). Games need not
 update for it, and those with 0.2.0 and 0.2.1 work together.
+
+0.2.2 only changes the server, too: [while it shuts down it registers nobody](#codes), so hosts are found again soon
+after a quick restart. Games need not update for it either.
 
 What needs a newer version:
 
