@@ -17,7 +17,7 @@ Joining by address and LAN play stay as they are.
 ## 1. The library
 
 ```toml
-lilypad = { git = "https://github.com/PNRxA/lilypad", tag = "v0.2.1" }
+lilypad = { git = "https://github.com/PNRxA/lilypad", tag = "v0.2.2" }
 ```
 
 * **Coming from 0.1:** update the lilypad server first. Players whose game has a Lilypad before 0.2.0 cannot join hosts
